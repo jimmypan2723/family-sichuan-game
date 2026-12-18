@@ -1295,9 +1295,8 @@ function offerTop3Message(job){
   }
   if (targets.length === 0) return;
   job.messageTargets = targets;
-  $("message-title").textContent = "🎉 擠進前三名了！" +
-    targets.map(function(t){ return t.label; }).join("、") +
-    " — 留一句話吧";
+  $("message-title").textContent = "🎉 恭喜，你擠進前三名，獲得留言機會。" +
+    "（" + targets.map(function(t){ return t.label; }).join("、") + "）";
   $("message-box").classList.remove("hidden");
   updateMessageCount();
 }
