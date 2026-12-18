@@ -228,7 +228,7 @@
         </label>
       </div>
     </fieldset>
-    <p class="note">不用輸入名字 — 選的臉就是你，成績會跟你的臉一起顯示在排行榜，大家都看得到。四種關卡的排行榜分開計算</p>
+    <p class="note">不用輸入名字 — 選的臉就是你，成績會跟你的臉一起顯示在排行榜，大家都看得到。四種關卡的排行榜分開計算。想挑戰「全破關」就從原始關卡開始，連續完成原始→集中→分開→重力；換關時可以休息，計時會停止</p>
   </section>
 
   <!-- ===== game ===== -->
@@ -276,7 +276,7 @@
       <button type="button" role="tab" data-tab="fastest" aria-selected="false">最快完成</button>
       <button type="button" role="tab" data-tab="recent" aria-selected="false">最近紀錄</button>
     </div>
-    <p id="board-sub" class="board-sub">四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列四關都完成過的人，依四關最高分總和排名</p>
+    <p id="board-sub" class="board-sub">四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名</p>
     <div class="refresh-row">
       <button id="refresh-btn" type="button" class="refresh-btn">↻ 更新排行榜</button>
     </div>
@@ -292,9 +292,12 @@
     重力（上方的牌往下掉補位）。四種關卡的排行榜和完成次數都分開計算；以前的成績都算「原始關卡」。
     完成任一關卡後，完成視窗會自動顯示將進入的下一關（原始→集中→分開→重力），
     按按鈕就用同一個臉直接開始下一關；重力完成後四種關卡全部完成，下一輪回到原始關卡。
-    每人最高分和最快完成最後還有一區「全破關」，只列四種關卡都完成過的人：
-    最高分全破關依四關最高分總和排名，最快完成全破關依四關最快時間總和排名，
-    每一列都看得到各關的成績明細。</p>
+    每人最高分和最快完成最後還有一區「全破關」：全破關是指從原始關卡開始，
+    依序連續完成集中、分開、重力四關（不是各玩一次湊齊）。換關中間可以休息，
+    計時會停止，按「進入下一關」才繼續計時，休息時間不計入總用時；
+    中途換臉、離開，或從非原始關卡開始，就不算全破關挑戰。
+    全破關成績以四關總分／總用時排名，每一列都看得到各關明細，
+    單關成績也會照常存進各自關卡的排行榜。</p>
   </details>
 </main>
 
@@ -353,7 +356,13 @@ var MODE_DESCS = {
   gravity: "上方的牌往下掉補位"
 };
 function validMode(m){ return MODES.indexOf(m) >= 0 ? m : "original"; }
-function modeLabel(m){ return MODE_LABELS[validMode(m)] + "關卡"; }
+/* A saved record may also be a 全破關 (all-clear) run: one continuous
+   run original → center → split → gravity. It is not a playable level,
+   so it stays out of MODES and the level picker. */
+function validRecordMode(m){ return m === "allclear" ? "allclear" : validMode(m); }
+function modeLabel(m){
+  return m === "allclear" ? "全破關" : MODE_LABELS[validMode(m)] + "關卡";
+}
 /* Level progression after a finish: original → center → split →
    gravity, then back to original for the next round. */
 function nextMode(m){
@@ -404,7 +413,15 @@ function docToRow(doc){
     /* No mode field (every record from before levels existed) or an
        unrecognised value counts as the original level. Whitelisting
        also keeps stored strings out of the leaderboard's innerHTML. */
-    mode: validMode(fieldValue(f.mode)),
+    mode: validRecordMode(fieldValue(f.mode)),
+    /* Per-leg detail of an all-clear run (absent on single-level rows). */
+    legs: MODES.map(function(mode){
+      return {
+        mode: mode,
+        score: numField(f, mode + "Score"),
+        seconds: numField(f, mode + "Seconds")
+      };
+    }),
     createdAt: fieldValue(f.createdAt) || doc.createTime || null
   };
 }
@@ -437,7 +454,11 @@ function postScore(rec){
   ["faceIndex","score","solveSeconds","moves","hints","shuffles"].forEach(function(k){
     fields[k] = { integerValue: String(rec[k]) };
   });
-  fields.mode = { stringValue: validMode(rec.mode) };
+  fields.mode = { stringValue: validRecordMode(rec.mode) };
+  if (rec.legs) rec.legs.forEach(function(leg){
+    fields[leg.mode + "Score"] = { integerValue: String(leg.score) };
+    fields[leg.mode + "Seconds"] = { integerValue: String(leg.seconds) };
+  });
   fields.createdAt = { timestampValue: new Date().toISOString() };
   return fetch(SCORES_URL + "?key=" + FIREBASE.apiKey, {
     method: "POST",
@@ -628,6 +649,16 @@ var state = {
   scores: null,        /* null = not loaded yet */
   scoresError: false,
   savedId: null,
+  savedAllClearId: null,
+  singleSaved: false,
+  allClearSaved: false,
+  pendingAllClear: null, /* totals of a just-finished all-clear run */
+  /* Continuous all-clear run in progress: { faceIndex, legs: [...] }.
+     Starts only by starting the original level; the next leg must be
+     entered from the finish dialog. Switching face / leaving / replaying
+     a non-original level abandons it. In-memory only — closing the page
+     mid-run ends the run, as it should. */
+  challenge: null,
   saving: false,
   seedChecked: false
 };
@@ -662,7 +693,16 @@ function renderGame(){
   $("player-avatar").src = FACES[state.playerFace];
   $("player-avatar").alt = "你的臉（" + faceLabel(state.playerFace) + "）";
   $("player-name").textContent = faceLabel(state.playerFace);
-  $("player-how").textContent = modeLabel(state.gameMode) +
+  var challengeNote = "";
+  if (state.challenge && state.challenge.faceIndex === state.playerFace){
+    var doneLegs = state.challenge.legs.length;
+    challengeNote = " · 🏆 全破關挑戰第 " + Math.min(doneLegs + 1, 4) + "/4 關" +
+      (doneLegs > 0
+        ? "（已累計 " + challengeTotals().score.toLocaleString() + " 分 / " +
+          formatTime(challengeTotals().seconds) + "）"
+        : "");
+  }
+  $("player-how").textContent = modeLabel(state.gameMode) + challengeNote +
     " · 點兩個一樣的人，連線最多轉兩個彎就可以消掉";
   $("switch-btn").textContent = state.confirmAction === "switch" ? "確定換玩家？" : "換玩家";
   $("restart-btn").textContent = state.confirmAction === "restart" ? "確定重來？" : "重新開始";
@@ -740,8 +780,33 @@ function stopTimer(){
   if (state.timerId !== null){ clearInterval(state.timerId); state.timerId = null; }
 }
 
-function startGame(){
+function challengeTotals(){
+  var t = { score: 0, seconds: 0, moves: 0, hints: 0, shuffles: 0 };
+  if (state.challenge) state.challenge.legs.forEach(function(leg){
+    t.score += leg.score; t.seconds += leg.seconds; t.moves += leg.moves;
+    t.hints += leg.hints; t.shuffles += leg.shuffles;
+  });
+  return t;
+}
+/* opts.keepChallenge: entering the next leg, or restarting the current
+   leg of a run. Otherwise starting the original level begins a fresh
+   all-clear run, and starting any other level is a standalone game
+   that never counts toward 全破關. */
+function startGame(opts){
+  opts = opts || {};
   state.gameMode = state.mode;
+  if (!opts.keepChallenge){
+    state.challenge = state.gameMode === "original"
+      ? { faceIndex: state.playerFace, legs: [] } : null;
+  } else if (!state.challenge && state.gameMode === "original"){
+    state.challenge = { faceIndex: state.playerFace, legs: [] };
+  } else if (state.challenge &&
+             (state.challenge.faceIndex !== state.playerFace ||
+              MODES[state.challenge.legs.length] !== state.gameMode)){
+    /* Kept run no longer lines up with this game — it does not count. */
+    state.challenge = state.gameMode === "original"
+      ? { faceIndex: state.playerFace, legs: [] } : null;
+  }
   state.grid = newGrid();
   state.selected = null;
   state.hintPair = null;
@@ -755,6 +820,10 @@ function startGame(){
   state.gameOver = false;
   state.confirmAction = null;
   state.savedId = null;
+  state.savedAllClearId = null;
+  state.singleSaved = false;
+  state.allClearSaved = false;
+  state.pendingAllClear = null;
   state.saving = false;
   /* The solve timer starts the moment the game starts. */
   state.startedAt = Date.now();
@@ -821,6 +890,26 @@ function clickTile(r, c){
         shuffles: state.shuffles,
         score: computeScore(seconds, state.moves, state.hints, state.shuffles)
       };
+      /* If this game is the expected next leg of an all-clear run,
+         bank it. The clock is already stopped, so resting between
+         levels never counts toward the run's total time. */
+      if (state.challenge && state.challenge.faceIndex === state.playerFace &&
+          MODES[state.challenge.legs.length] === state.gameMode){
+        state.challenge.legs.push({
+          mode: state.gameMode, score: state.finished.score,
+          seconds: seconds, moves: state.moves,
+          hints: state.hints, shuffles: state.shuffles
+        });
+        if (state.challenge.legs.length === MODES.length){
+          var totals = challengeTotals();
+          state.pendingAllClear = {
+            score: totals.score, seconds: totals.seconds,
+            moves: totals.moves, hints: totals.hints,
+            shuffles: totals.shuffles,
+            legs: state.challenge.legs.slice()
+          };
+        }
+      }
       renderGame();
       showFinish();
       saveResult();
@@ -890,18 +979,43 @@ function showFinish(){
      corrected from the freshly loaded leaderboard once saved. */
   var prior = countCompletions(state.playerFace, state.gameMode);
   renderFinishCompletions(prior === null ? null : prior + 1);
-  /* Automatically announce the next level (same face continues);
-     the timer only starts when the next-level button is pressed. */
+  /* Automatically announce the next level (same face continues).
+     Between levels the player may rest: the clock is stopped and only
+     starts again when the next-level button is pressed, so rest time
+     never counts toward an all-clear run. */
   var next = nextMode(state.gameMode);
-  if (state.gameMode === "gravity"){
-    $("next-level").innerHTML = "🏆 四種關卡全部完成！" +
+  var inRun = !!(state.challenge &&
+    state.challenge.faceIndex === state.playerFace &&
+    state.challenge.legs.length > 0);
+  if (state.pendingAllClear){
+    var ac = state.pendingAllClear;
+    $("next-level").innerHTML = "🏆 全破關完成！原始→集中→分開→重力連續闖完" +
+      '<span class="next-desc">四關總分 ' + ac.score.toLocaleString() +
+      " 分 · 總用時 " + formatTime(ac.seconds) +
+      "（換關休息時間不計）。下一輪將回到「" + modeLabel(next) + "」：" +
+      MODE_DESCS[next] + "，從原始開始又是新的一次全破關挑戰</span>";
+    $("next-btn").textContent = "回到「" + modeLabel(next) + "」▶";
+  } else if (inRun){
+    var totals = challengeTotals();
+    $("next-level").innerHTML = "🏆 全破關挑戰 " +
+      state.challenge.legs.length + "/4 關完成 · 將進入下一關：「" +
+      modeLabel(next) + "」" +
+      '<span class="next-desc">' + MODE_DESCS[next] +
+      "。目前累計 " + totals.score.toLocaleString() + " 分 / " +
+      formatTime(totals.seconds) +
+      "。現在可以休息，計時已停止 — 準備好再按，計時才會繼續</span>";
+    $("next-btn").textContent = "進入下一關：「" + modeLabel(next) + "」▶";
+  } else if (state.gameMode === "gravity"){
+    $("next-level").innerHTML = "四種關卡的最後一關完成！" +
       '<span class="next-desc">下一輪將回到「' + modeLabel(next) + "」：" +
-      MODE_DESCS[next] + "。準備好再按，計時才會開始</span>";
+      MODE_DESCS[next] +
+      "。從原始開始連續闖完四關，就是一次全破關挑戰。準備好再按，計時才會開始</span>";
     $("next-btn").textContent = "回到「" + modeLabel(next) + "」▶";
   } else {
     $("next-level").innerHTML = "⏭️ 將進入下一關：「" + modeLabel(next) + "」" +
       '<span class="next-desc">' + MODE_DESCS[next] +
-      "。準備好再按，計時才會開始</span>";
+      "。這一局不是從原始開始連續闖關，不算全破關挑戰" +
+      "（全破關要從原始開始）。準備好再按，計時才會開始</span>";
     $("next-btn").textContent = "進入下一關：「" + modeLabel(next) + "」▶";
   }
   $("save-error").classList.add("hidden");
@@ -915,17 +1029,47 @@ function saveResult(){
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
   $("save-status").textContent = "儲存成績中…";
-  postScore({
-    faceIndex: state.playerFace,
-    score: state.finished.score,
-    solveSeconds: state.finished.seconds,
-    moves: state.finished.moves,
-    hints: state.finished.hints,
-    shuffles: state.finished.shuffles,
-    mode: state.gameMode
-  }).then(function(row){
+  /* The single-level result always saves to its own level; a finished
+     all-clear run additionally saves one mode=allclear record with the
+     four-leg totals and per-leg detail. Retry only re-posts whichever
+     part has not landed yet. */
+  var chain = Promise.resolve();
+  if (!state.singleSaved){
+    chain = chain.then(function(){
+      return postScore({
+        faceIndex: state.playerFace,
+        score: state.finished.score,
+        solveSeconds: state.finished.seconds,
+        moves: state.finished.moves,
+        hints: state.finished.hints,
+        shuffles: state.finished.shuffles,
+        mode: state.gameMode
+      }).then(function(row){
+        state.singleSaved = true;
+        state.savedId = row.id;
+      });
+    });
+  }
+  if (state.pendingAllClear && !state.allClearSaved){
+    chain = chain.then(function(){
+      var ac = state.pendingAllClear;
+      return postScore({
+        faceIndex: state.playerFace,
+        score: ac.score,
+        solveSeconds: ac.seconds,
+        moves: ac.moves,
+        hints: ac.hints,
+        shuffles: ac.shuffles,
+        mode: "allclear",
+        legs: ac.legs
+      }).then(function(row){
+        state.allClearSaved = true;
+        state.savedAllClearId = row.id;
+      });
+    });
+  }
+  chain.then(function(){
     state.saving = false;
-    state.savedId = row.id;
     return loadScores().then(function(){
       var completions = countCompletions(state.playerFace, state.gameMode);
       if (completions !== null) renderFinishCompletions(Math.max(1, completions));
@@ -936,12 +1080,18 @@ function saveResult(){
           .sort(function(a, b){ return b.score - a.score; });
         modeTotal = sorted.length;
         for (var i = 0; i < sorted.length; i++)
-          if (sorted[i].id === row.id){ rank = i + 1; break; }
+          if (sorted[i].id === state.savedId){ rank = i + 1; break; }
       }
-      $("save-status").textContent = rank
+      var msg = rank
         ? "已儲存到「" + modeLabel(state.gameMode) + "」排行榜！目前排名第 " + rank +
           " 名（共 " + modeTotal + " 筆紀錄）"
         : "已儲存到「" + modeLabel(state.gameMode) + "」排行榜！";
+      if (state.pendingAllClear && state.allClearSaved){
+        var runs = countCompletions(state.playerFace, "allclear");
+        msg += " 🏆 全破關成績也已儲存" +
+          (runs ? "，這是你第 " + runs + " 次全破關！" : "！");
+      }
+      $("save-status").textContent = msg;
     });
   }).catch(function(err){
     state.saving = false;
@@ -959,8 +1109,9 @@ function saveResult(){
 /* ---------- leaderboard ----------
    Best-per-face and fastest are split into one section per level
    (original / center / split / gravity), plus a fifth "全破關"
-   (all-clear) section listing only faces that have completed all
-   four levels; recent mixes all levels and each row names the level
+   (all-clear) section listing only continuous runs that started at
+   the original level and went through all four in order (saved as
+   mode=allclear records); recent mixes all levels and each row names the level
    it was completed on. Records without a mode field were already
    mapped to "original" when loaded. */
 function modeRows(mode){
@@ -981,61 +1132,49 @@ function modeRows(mode){
     .sort(function(a, b){ return a.solveSeconds - b.solveSeconds || b.score - a.score; })
     .slice(0, 20);
 }
-/* 全破關: only faces with at least one completion in every level.
-   Best tab ranks by the sum of each level's best score; fastest tab
-   ranks by the sum of each level's fastest time. Each level's best
-   score and fastest time are taken independently (they may come
-   from different games), matching the per-level sections above. */
+/* 全破關: only continuous all-clear runs (mode=allclear records) —
+   started at the original level and finished center, split and
+   gravity in order, resting between levels with the clock stopped.
+   Playing each level once at separate times does not count, and old
+   single-level records are never combined into a run. Best tab shows
+   each face's highest run total; fastest tab each face's quickest
+   run total time. */
 function allClearRows(){
-  var byFace = {};
-  (state.scores || []).forEach(function(r){
-    var face = byFace[r.faceIndex] || (byFace[r.faceIndex] = {});
-    var m = face[r.mode] || (face[r.mode] =
-      { best: null, fastest: null, completions: 0 });
-    m.completions += 1;
-    if (!m.best || r.score > m.best.score) m.best = r;
-    if (!m.fastest || r.solveSeconds < m.fastest.solveSeconds) m.fastest = r;
+  var runs = (state.scores || []).filter(function(r){ return r.mode === "allclear"; });
+  var bestByFace = {}, runsByFace = {};
+  runs.forEach(function(r){
+    runsByFace[r.faceIndex] = (runsByFace[r.faceIndex] || 0) + 1;
+    var cur = bestByFace[r.faceIndex];
+    var better = !cur || (state.tab === "fastest"
+      ? r.solveSeconds < cur.solveSeconds ||
+        (r.solveSeconds === cur.solveSeconds && r.score > cur.score)
+      : r.score > cur.score ||
+        (r.score === cur.score && r.solveSeconds < cur.solveSeconds));
+    if (better) bestByFace[r.faceIndex] = r;
   });
-  var entries = [];
-  Object.keys(byFace).forEach(function(k){
-    var face = byFace[k];
-    if (!MODES.every(function(mode){ return !!face[mode]; })) return;
-    var entry = {
-      faceIndex: Number(k), perMode: face,
-      totalScore: 0, totalTime: 0, completions: 0
-    };
-    MODES.forEach(function(mode){
-      entry.totalScore += face[mode].best.score;
-      entry.totalTime += face[mode].fastest.solveSeconds;
-      entry.completions += face[mode].completions;
+  return Object.keys(bestByFace).map(function(k){
+      return Object.assign({}, bestByFace[k], { runs: runsByFace[k] });
+    })
+    .sort(function(a, b){
+      return state.tab === "fastest"
+        ? a.solveSeconds - b.solveSeconds || b.score - a.score
+        : b.score - a.score || a.solveSeconds - b.solveSeconds;
     });
-    entries.push(entry);
-  });
-  return entries.sort(function(a, b){
-    return state.tab === "fastest"
-      ? a.totalTime - b.totalTime || b.totalScore - a.totalScore
-      : b.totalScore - a.totalScore || a.totalTime - b.totalTime;
-  });
 }
 function allClearRowHtml(entry, idx){
-  /* Highlight when the just-saved record is one of the per-level
-     best/fastest records making up this row. */
-  var mine = !!state.savedId && MODES.some(function(mode){
-    var m = entry.perMode[mode];
-    var rec = state.tab === "fastest" ? m.fastest : m.best;
-    return rec && rec.id === state.savedId;
-  });
-  var breakdown = MODES.map(function(mode){
-    var m = entry.perMode[mode];
-    return MODE_LABELS[mode] + " " + (state.tab === "fastest"
-      ? formatTime(m.fastest.solveSeconds)
-      : m.best.score.toLocaleString() + " 分");
-  }).join(" · ");
+  var mine = !!entry.id && entry.id === state.savedAllClearId;
+  var breakdown = (entry.legs || []).filter(function(leg){
+      return typeof leg.score === "number" && typeof leg.seconds === "number";
+    }).map(function(leg){
+      return MODE_LABELS[leg.mode] + " " + (state.tab === "fastest"
+        ? formatTime(leg.seconds)
+        : leg.score.toLocaleString() + " 分");
+    }).join(" · ");
   var scoreHtml = state.tab === "fastest"
-    ? '<p class="num serif">' + formatTime(entry.totalTime) + '</p>' +
-      '<p class="unit">四關總時間</p>'
-    : '<p class="num serif">' + entry.totalScore.toLocaleString() + '</p>' +
-      '<p class="unit">四關總分</p>';
+    ? '<p class="num serif">' + formatTime(entry.solveSeconds) + '</p>' +
+      '<p class="unit">全破關總時間</p>'
+    : '<p class="num serif">' + entry.score.toLocaleString() + '</p>' +
+      '<p class="unit">全破關總分</p>';
   return '<li class="row' + (mine ? " mine" : "") + '">' +
       '<span class="rank serif' + (idx < 3 ? " r" + (idx + 1) : "") + '">' +
         (idx + 1) + '</span>' +
@@ -1045,8 +1184,13 @@ function allClearRowHtml(entry, idx){
         '<p class="name">' + esc(faceLabel(entry.faceIndex)) +
           '<span class="mode-tag all-clear-tag">全破關</span>' +
           (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
-        '<p class="detail">' + breakdown + '</p>' +
-        '<p class="detail">四關共完成 ' + entry.completions + ' 次</p>' +
+        (breakdown ? '<p class="detail">' + breakdown + '</p>' : "") +
+        '<p class="detail">已全破關 ' + entry.runs + ' 次' +
+          (state.tab === "fastest"
+            ? ' · 總分 ' + entry.score.toLocaleString() + ' 分'
+            : ' · 總用時 ' + formatTime(entry.solveSeconds)) +
+          (entry.createdAt ? ' · ' + esc(formatDate(entry.createdAt)) : "") +
+          '</p>' +
       '</div>' +
       '<div class="score">' + scoreHtml + '</div>' +
     '</li>';
@@ -1087,9 +1231,9 @@ function renderLeaderboard(){
     btn.setAttribute("aria-selected", btn.getAttribute("data-tab") === state.tab ? "true" : "false");
   });
   $("board-sub").textContent = state.tab === "best"
-    ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列四關都完成過的人，依四關最高分總和排名"
+    ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
-    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面；最後的「全破關」區只列四關都完成過的人，依四關最快時間總和排名"
+    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總用時排名（換關休息不計時）"
     : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
@@ -1117,7 +1261,7 @@ function renderLeaderboard(){
   }
   /* Best / fastest: one section per level, in original/center/split/
      gravity order, each ranked on its own, then the 全破關 section
-     for faces that have completed all four levels. */
+     for continuous runs through all four levels. */
   var sections = MODES.map(function(mode){
     var rows = modeRows(mode);
     var count = state.scores.filter(function(r){ return r.mode === mode; }).length;
@@ -1133,8 +1277,8 @@ function renderLeaderboard(){
   });
   var cleared = allClearRows();
   var clearedInner = cleared.length === 0
-    ? '<p class="empty-box">還沒有人四種關卡都完成過 — ' +
-      '原始、集中、分開、重力各完成一次，就會出現在這裡！</p>'
+    ? '<p class="empty-box">還沒有人全破關 — 從原始關卡開始，' +
+      '連續完成集中、分開、重力（換關可以休息，計時會停止），就會出現在這裡！</p>'
     : '<ol class="rows">' +
       cleared.map(function(entry, idx){ return allClearRowHtml(entry, idx); }).join("") +
       "</ol>";
@@ -1142,9 +1286,10 @@ function renderLeaderboard(){
     '<section class="mode-section all-clear">' +
     '<h3 class="serif"><span>🏆「全破關」</span>' +
     '<span class="mode-count">' + cleared.length + ' 人全破關</span></h3>' +
-    '<p class="all-clear-note">只列四種關卡都完成過的人，依' +
-    (state.tab === "fastest" ? "四關最快時間總和" : "四關最高分總和") +
-    '排名</p>' + clearedInner + "</section>");
+    '<p class="all-clear-note">從原始開始連續闖完原始→集中→分開→重力才算全破關' +
+    '（換關可休息，休息不計時），依' +
+    (state.tab === "fastest" ? "全破關總用時" : "全破關總分") +
+    '排名，每人顯示自己最好的一次</p>' + clearedInner + "</section>");
   body.innerHTML = sections.join("");
 }
 function loadScores(){
@@ -1196,13 +1341,17 @@ $("restart-btn").addEventListener("click", function(){
   if (inProgress() && state.confirmAction !== "restart"){
     state.confirmAction = "restart"; renderGame(); return;
   }
-  startGame();
+  /* Restarting the current leg keeps an all-clear run's banked legs;
+     restarting the original level with no run starts a fresh run. */
+  state.mode = state.gameMode;
+  startGame({ keepChallenge: true });
 });
 $("switch-btn").addEventListener("click", function(){
   if (inProgress() && state.confirmAction !== "switch"){
     state.confirmAction = "switch"; renderGame(); return;
   }
   state.confirmAction = null;
+  state.challenge = null;     /* switching face abandons any all-clear run */
   state.gameOver = true;      /* stop the clock while picking */
   state.startedAt = null;
   stopTimer();
@@ -1222,10 +1371,17 @@ function syncModePicker(){
   });
 }
 $("next-btn").addEventListener("click", function(){
-  /* Same face, straight into the next level in the sequence. */
+  /* Same face, straight into the next level in the sequence. If an
+     all-clear run is in progress this continues it (rest over, the
+     clock starts again now); wrapping back to the original level
+     starts a fresh run. */
+  var continuing = !!(state.challenge && !state.pendingAllClear &&
+    state.challenge.faceIndex === state.playerFace &&
+    state.challenge.legs.length > 0 &&
+    MODES[state.challenge.legs.length] === nextMode(state.gameMode));
   state.mode = nextMode(state.gameMode);
   syncModePicker();
-  startGame();
+  startGame({ keepChallenge: continuing });
 });
 $("again-btn").addEventListener("click", function(){
   state.mode = state.gameMode;
@@ -1234,6 +1390,9 @@ $("again-btn").addEventListener("click", function(){
 });
 $("retry-save-btn").addEventListener("click", saveResult);
 $("view-board-btn").addEventListener("click", function(){
+  /* Leaving the finish dialog for the leaderboard ends any run in
+     progress (a completed all-clear is already saved by then). */
+  if (!state.pendingAllClear) state.challenge = null;
   $("finish-overlay").classList.add("hidden");
   loadScores();
   $("leaderboard").scrollIntoView({ behavior: "smooth", block: "start" });
