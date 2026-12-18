@@ -189,9 +189,12 @@
     border-radius:999px;background:var(--felt);color:var(--cream);
     font-size:1.0625rem;font-weight:900}
   .dialog .completions .count{color:var(--gold);font-variant-numeric:tabular-nums}
-  .dialog .rank-status{margin:1rem 0 0;font-size:1.125rem;font-weight:900;line-height:1.6}
+  .dialog .rank-status{margin:1rem 0 0;padding:.75rem 1rem;border-radius:1rem;
+    border:2px solid var(--gold);background:var(--cream);color:#2b2118;
+    font-size:1.125rem;font-weight:900;line-height:1.6}
   .dialog .rank-status .rank-line{display:block}
   .dialog .rank-status .rank-num{color:var(--accent);font-variant-numeric:tabular-nums}
+  .dialog .rank-status .rank-note{display:block;font-size:.8125rem;font-weight:500;color:#7a6a55}
   .dialog .next-level{margin:1rem 0 0;padding:.75rem 1rem;border-radius:1rem;
     border:2px dashed var(--gold);background:var(--cream);color:#2b2118;
     font-size:1.0625rem;font-weight:900;line-height:1.5}
@@ -1172,6 +1175,57 @@ function rankLineHtml(mode, info){
     '」最快完成第 <span class="rank-num">' + info.rank +
     '</span> 名／共 ' + info.total + ' 筆，約前 ' + info.percent + '%</span>';
 }
+/* Rank of a just-finished result among the records collected so far,
+   computed by inserting the result into the loaded leaderboard. This
+   is shown the moment the finish dialog opens — the player must not
+   have to wait for the save + leaderboard reload to learn their rank
+   and percentile — and it is also the fallback if that reload fails
+   or the saved record is not in the reloaded list (e.g. collapsed by
+   de-duplication), cases where the rank used to silently disappear.
+   excludeId drops the already-saved copy of this same result so it is
+   never counted twice. Returns null only if no records are loaded. */
+function provisionalRankInfo(mode, seconds, score, excludeId){
+  if (!state.scores) return null;
+  var rows = state.scores.filter(function(r){
+    return r.mode === mode && r.id !== excludeId;
+  });
+  var me = { id: "__just_finished__", solveSeconds: seconds, score: score,
+             createdAt: new Date().toISOString() };
+  rows.push(me);
+  rows.sort(compareFastest);
+  var rank = rows.indexOf(me) + 1, total = rows.length;
+  return {
+    rank: rank, total: total,
+    percent: Math.min(100, Math.max(1, Math.ceil(rank / total * 100)))
+  };
+}
+/* Fill the finish dialog's rank box. Always leaves something visible:
+   the rank lines when they can be computed, otherwise an explicit
+   note — never a silently hidden box. */
+function renderFinishRank(lines, note){
+  var el = $("finish-rank");
+  if (lines && lines.length > 0){
+    el.innerHTML = lines.join("") + (note
+      ? '<span class="rank-note">' + esc(note) + "</span>" : "");
+  } else {
+    el.textContent = "🏅 排名暫時算不出來（排行榜還沒載入完成），" +
+      "儲存後按「看排行榜」更新就看得到你的名次";
+  }
+  el.classList.remove("hidden");
+}
+/* Provisional rank lines for the just-finished game (its level, plus
+   全破關 when this finish completed a run), from the records already
+   loaded. Empty when nothing is loaded yet. */
+function provisionalRankLines(mode, finished, allClear){
+  var lines = [];
+  var single = provisionalRankInfo(mode, finished.seconds, finished.score, null);
+  if (single) lines.push(rankLineHtml(mode, single));
+  if (allClear){
+    var ac = provisionalRankInfo("allclear", allClear.seconds, allClear.score, null);
+    if (ac) lines.push(rankLineHtml("allclear", ac));
+  }
+  return lines;
+}
 function countCompletions(faceIndex, mode){
   if (!state.scores) return null;
   return state.scores.filter(function(r){
@@ -1201,10 +1255,17 @@ function showFinish(){
      corrected from the freshly loaded leaderboard once saved. */
   var prior = countCompletions(state.playerFace, state.gameMode);
   renderFinishCompletions(prior === null ? null : prior + 1);
-  /* Rank among all collected records is known once this result is
-     saved and the leaderboard reloaded (see saveResult). */
-  $("finish-rank").textContent = "🏅 排名計算中…";
-  $("finish-rank").classList.remove("hidden");
+  /* Show the rank and percentile right away, computed against the
+     records collected so far; saveResult confirms it against the
+     freshly reloaded leaderboard once this result is saved. */
+  var provisional = provisionalRankLines(
+    state.gameMode, f, state.pendingAllClear);
+  if (provisional.length > 0){
+    renderFinishRank(provisional, "（儲存後再確認一次排名）");
+  } else {
+    $("finish-rank").textContent = "🏅 排名計算中…";
+    $("finish-rank").classList.remove("hidden");
+  }
   /* Automatically announce the next level (same face continues).
      Between levels the player may rest: the clock is stopped and only
      starts again when the next-level button is pressed, so rest time
@@ -1257,6 +1318,9 @@ function showFinish(){
   setSaveButtonsDisabled(false);
   $("save-status").textContent = "儲存中…";
   $("finish-overlay").classList.remove("hidden");
+  /* Start at the top so the score, rank and percentile are the first
+     thing seen, even on a short phone screen. */
+  document.querySelector("#finish-overlay .dialog").scrollTop = 0;
 }
 function setSaveButtonsDisabled(disabled){
   ["retry-save-btn", "next-btn", "again-btn", "view-board-btn"].forEach(function(id){
@@ -1283,12 +1347,25 @@ function updateMessageCount(){
 function offerTop3Message(job){
   if (job.messageDone || job.messageTargets) return;
   var targets = [];
+  /* Fall back to the provisional rank if the saved record is not in
+     the reloaded list (reload failed / de-duplicated), so a top-3
+     finish never loses its message chance to a loading hiccup. */
   var singleRank = fastestRankSingle(job.mode, job.singleId);
+  if (singleRank === null){
+    var provSingle = provisionalRankInfo(job.mode, job.finished.seconds,
+      job.finished.score, job.singleId);
+    singleRank = provSingle ? provSingle.rank : null;
+  }
   if (singleRank !== null && singleRank <= 3)
     targets.push({ id: job.singleId, label: "「" + modeLabel(job.mode) +
       "」最快完成第 " + singleRank + " 名" });
   if (job.allClear && job.allClearDone){
     var acRank = fastestRankAllClear(job.allClearId);
+    if (acRank === null){
+      var provAc = provisionalRankInfo("allclear", job.allClear.seconds,
+        job.allClear.score, job.allClearId);
+      acRank = provAc ? provAc.rank : null;
+    }
     if (acRank !== null && acRank <= 3)
       targets.push({ id: job.allClearId, label: "「全破關」最快完成第 " +
         acRank + " 名" });
@@ -1367,8 +1444,16 @@ function saveResult(){
   setSaveButtonsDisabled(true);
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
-  $("finish-rank").textContent = "🏅 排名計算中…";
-  $("finish-rank").classList.remove("hidden");
+  /* Keep the rank visible while saving: refresh the provisional rank
+     (records may have loaded since the dialog opened) instead of
+     replacing it with 「排名計算中…」. */
+  var provisional = provisionalRankLines(job.mode, job.finished, job.allClear);
+  if (provisional.length > 0){
+    renderFinishRank(provisional, "（儲存後再確認一次排名）");
+  } else if (!$("finish-rank").textContent){
+    $("finish-rank").textContent = "🏅 排名計算中…";
+    $("finish-rank").classList.remove("hidden");
+  }
   $("save-status").textContent = "儲存中…";
   /* The single-level result always saves to its own level; a finished
      all-clear run additionally saves one mode=allclear record with the
@@ -1431,21 +1516,30 @@ function saveResult(){
     if (completions !== null) renderFinishCompletions(Math.max(1, completions));
     /* Where this result stands among every collected record of its
        level — and, for a finished all-clear run, among all 全破關
-       runs too — by fastest time, with the top-percent share. */
-    var rankLines = [];
+       runs too — by fastest time, with the top-percent share. If the
+       saved record is not in the reloaded list (the reload failed and
+       kept the older list, or de-duplication collapsed it), fall back
+       to inserting this result into the loaded records: the rank and
+       percentile must always be shown, never silently hidden. */
+    var rankLines = [], usedFallback = false;
     var singleInfo = fastestRankInfo(job.mode, job.singleId);
+    if (!singleInfo){
+      singleInfo = provisionalRankInfo(job.mode, job.finished.seconds,
+        job.finished.score, job.singleId);
+      if (singleInfo) usedFallback = true;
+    }
     if (singleInfo) rankLines.push(rankLineHtml(job.mode, singleInfo));
     if (job.allClear && job.allClearDone){
       var allClearInfo = fastestRankInfo("allclear", job.allClearId);
+      if (!allClearInfo){
+        allClearInfo = provisionalRankInfo("allclear", job.allClear.seconds,
+          job.allClear.score, job.allClearId);
+        if (allClearInfo) usedFallback = true;
+      }
       if (allClearInfo) rankLines.push(rankLineHtml("allclear", allClearInfo));
     }
-    var rankEl = $("finish-rank");
-    if (rankLines.length > 0){
-      rankEl.innerHTML = rankLines.join("");
-      rankEl.classList.remove("hidden");
-    } else {
-      rankEl.classList.add("hidden");
-    }
+    renderFinishRank(rankLines, usedFallback
+      ? "（排行榜更新未完成，以目前收集到的成績計算）" : "");
     var msg = "已儲存到「" + modeLabel(job.mode) + "」排行榜！";
     if (job.allClear && job.allClearDone){
       var runs = countCompletions(job.faceIndex, "allclear");
@@ -1463,9 +1557,11 @@ function saveResult(){
     if (countCompletions(job.faceIndex, job.mode) === null)
       $("finish-completions").textContent =
         "🏆 你完成了「" + modeLabel(job.mode) + "」！";
-    /* Not saved yet, so there is no collected rank to show; a retry
-       that lands fills it in. */
-    $("finish-rank").classList.add("hidden");
+    /* Even if saving failed, still show where this result ranks among
+       the collected records; a retry that lands confirms it. */
+    renderFinishRank(
+      provisionalRankLines(job.mode, job.finished, job.allClear),
+      "（成績尚未儲存，以目前收集到的成績計算）");
     $("save-status").textContent = "";
     var e = $("save-error");
     /* Only reached after all SAVE_ATTEMPTS automatic retries failed. */
