@@ -189,6 +189,9 @@
     border-radius:999px;background:var(--felt);color:var(--cream);
     font-size:1.0625rem;font-weight:900}
   .dialog .completions .count{color:var(--gold);font-variant-numeric:tabular-nums}
+  .dialog .rank-status{margin:1rem 0 0;font-size:1.125rem;font-weight:900;line-height:1.6}
+  .dialog .rank-status .rank-line{display:block}
+  .dialog .rank-status .rank-num{color:var(--accent);font-variant-numeric:tabular-nums}
   .dialog .next-level{margin:1rem 0 0;padding:.75rem 1rem;border-radius:1rem;
     border:2px dashed var(--gold);background:var(--cream);color:#2b2118;
     font-size:1.0625rem;font-weight:900;line-height:1.5}
@@ -317,11 +320,15 @@
     單關成績也會照常存進各自關卡的排行榜。
     「每人最高分」每人只顯示自己最好的一次；「最快完成」則每一筆紀錄
     都列出排名，同一人多次都列，各關卡與全破關區都依用時排序顯示前 10 名。</p>
+    <p>完成任一關卡或全破關後，完成視窗會顯示這次成績在該關卡（或全破關）
+    所有已收集成績中以完成時間計算排第幾名、約前百分之多少
+    （例如第 3 名／共 54 筆，約前 6%）。</p>
     <p>前三名留言：完成任一關卡或全破關後，如果這次成績以完成時間計算
     擠進該關卡（或全破關）「最快完成」的前三筆紀錄（不分人，同一人
     多次都算），完成視窗會出現留言框，
-    可以留一句最多 50 字的話，也可以略過。留言會顯示在「最快完成」
-    各區前三筆紀錄的旁邊，「最近紀錄」裡每一筆留言也都看得到。</p>
+    可以留一句最多 50 字的話，也可以略過。留言之後一直保留顯示：
+    就算之後被擠到第 4～10 名，「最快完成」各區前 10 名紀錄旁邊
+    還是看得到留言，「最近紀錄」裡每一筆有留言的紀錄也都看得到。</p>
   </details>
 </main>
 
@@ -333,11 +340,12 @@
     <p id="finish-summary" class="summary"></p>
     <p class="final-score serif"><span id="finish-score">0</span><span class="unit">分</span></p>
     <p id="finish-completions" class="completions" role="status"></p>
+    <p id="finish-rank" class="rank-status" role="status"></p>
     <p id="next-level" class="next-level" role="status"></p>
     <p id="save-status" class="save-status" role="status"></p>
     <div id="message-box" class="message-box hidden">
       <p id="message-title" class="message-title"></p>
-      <p class="message-hint">留言會顯示在「最快完成」的前三名旁邊，大家在「最近紀錄」也看得到。不想留言可以直接按下面的按鈕略過。</p>
+      <p class="message-hint">留言會一直保留：之後就算被擠到第 4～10 名，「最快完成」前 10 名旁邊還是看得到，大家在「最近紀錄」也看得到。不想留言可以直接按下面的按鈕略過。</p>
       <textarea id="message-input" rows="2" placeholder="寫一句話給家人吧（最多 50 字）" aria-label="破關留言，最多 50 字"></textarea>
       <div class="message-foot">
         <span id="message-count" class="char-count">0 / 50</span>
@@ -1126,27 +1134,43 @@ function compareFastest(a, b){
   return a.solveSeconds - b.solveSeconds || b.score - a.score ||
     String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
 }
-/* Fastest rank (1-based) of one saved single-level record within its
-   level, or null if it is not in the loaded records. */
-function fastestRankSingle(mode, id){
+/* Fastest rank of one saved record among every collected record of
+   its level (or of all 全破關 runs), using the exact 「最快完成」
+   ordering: every record ranked on its own, same person multiple
+   times. Returns { rank, total, percent } — percent is the share of
+   collected records this result sits within, rounded up so it is
+   never understated (3rd of 54 → 約前 6%) — or null if the record is
+   not in the loaded records. */
+function fastestRankInfo(mode, id){
   if (!state.scores || !id) return null;
   var sorted = state.scores.filter(function(r){ return r.mode === mode; })
     .sort(compareFastest);
-  for (var i = 0; i < sorted.length; i++)
-    if (sorted[i].id === id) return i + 1;
+  for (var i = 0; i < sorted.length; i++){
+    if (sorted[i].id === id){
+      var rank = i + 1, total = sorted.length;
+      return {
+        rank: rank, total: total,
+        percent: Math.min(100, Math.max(1, Math.ceil(rank / total * 100)))
+      };
+    }
+  }
   return null;
 }
-/* Fastest rank of one saved all-clear run, matching the 全破關 section
-   of 「最快完成」: every run is listed and ranked on its own (the same
-   person can hold several places), so any run in the top 3 records —
-   regardless of whose — qualifies for a message. */
+function fastestRankSingle(mode, id){
+  var info = fastestRankInfo(mode, id);
+  return info ? info.rank : null;
+}
+/* Any all-clear run in the top 3 records — regardless of whose —
+   qualifies for a message, matching the 全破關 fastest section. */
 function fastestRankAllClear(id){
-  if (!state.scores || !id) return null;
-  var sorted = state.scores.filter(function(r){ return r.mode === "allclear"; })
-    .sort(compareFastest);
-  for (var i = 0; i < sorted.length; i++)
-    if (sorted[i].id === id) return i + 1;
-  return null;
+  var info = fastestRankInfo("allclear", id);
+  return info ? info.rank : null;
+}
+/* One 「第 N 名／共 M 筆，約前 P%」 line for the finish dialog. */
+function rankLineHtml(mode, info){
+  return '<span class="rank-line">🏅「' + esc(modeLabel(mode)) +
+    '」最快完成第 <span class="rank-num">' + info.rank +
+    '</span> 名／共 ' + info.total + ' 筆，約前 ' + info.percent + '%</span>';
 }
 function countCompletions(faceIndex, mode){
   if (!state.scores) return null;
@@ -1177,6 +1201,10 @@ function showFinish(){
      corrected from the freshly loaded leaderboard once saved. */
   var prior = countCompletions(state.playerFace, state.gameMode);
   renderFinishCompletions(prior === null ? null : prior + 1);
+  /* Rank among all collected records is known once this result is
+     saved and the leaderboard reloaded (see saveResult). */
+  $("finish-rank").textContent = "🏅 排名計算中…";
+  $("finish-rank").classList.remove("hidden");
   /* Automatically announce the next level (same face continues).
      Between levels the player may rest: the clock is stopped and only
      starts again when the next-level button is pressed, so rest time
@@ -1250,7 +1278,8 @@ function updateMessageCount(){
    level and/or as an all-clear run, offer one message box. A single
    message is attached to every qualifying record from this finish
    (the level record and, when applicable, the all-clear record), so
-   it shows in each fastest top 3 it earned and in 最近紀錄. */
+   it shows in each fastest top 10 it earned a place in (a message
+   earned in the top 3 stays visible down to 10th) and in 最近紀錄. */
 function offerTop3Message(job){
   if (job.messageDone || job.messageTargets) return;
   var targets = [];
@@ -1300,7 +1329,7 @@ function sendTop3Message(){
     if (state.saveJob !== job) return;
     setSaveButtonsDisabled(false);
     $("message-box").classList.add("hidden");
-    status.textContent = "💬 留言已儲存！在「最快完成」前三名和「最近紀錄」都看得到";
+    status.textContent = "💬 留言已儲存！在「最快完成」前 10 名和「最近紀錄」都看得到，就算之後被擠到第 4～10 名也還在";
     loadScores();
   }).catch(function(){
     job.messageSaving = false;
@@ -1339,6 +1368,8 @@ function saveResult(){
   setSaveButtonsDisabled(true);
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
+  $("finish-rank").textContent = "🏅 排名計算中…";
+  $("finish-rank").classList.remove("hidden");
   $("save-status").textContent = "儲存中…";
   /* The single-level result always saves to its own level; a finished
      all-clear run additionally saves one mode=allclear record with the
@@ -1399,19 +1430,24 @@ function saveResult(){
        this game counts exactly once. */
     var completions = countCompletions(job.faceIndex, job.mode);
     if (completions !== null) renderFinishCompletions(Math.max(1, completions));
-    var rank = null, modeTotal = 0;
-    if (state.scores){
-      var sorted = state.scores
-        .filter(function(r){ return r.mode === job.mode; })
-        .sort(function(a, b){ return b.score - a.score; });
-      modeTotal = sorted.length;
-      for (var i = 0; i < sorted.length; i++)
-        if (sorted[i].id === job.singleId){ rank = i + 1; break; }
+    /* Where this result stands among every collected record of its
+       level — and, for a finished all-clear run, among all 全破關
+       runs too — by fastest time, with the top-percent share. */
+    var rankLines = [];
+    var singleInfo = fastestRankInfo(job.mode, job.singleId);
+    if (singleInfo) rankLines.push(rankLineHtml(job.mode, singleInfo));
+    if (job.allClear && job.allClearDone){
+      var allClearInfo = fastestRankInfo("allclear", job.allClearId);
+      if (allClearInfo) rankLines.push(rankLineHtml("allclear", allClearInfo));
     }
-    var msg = rank
-      ? "已儲存到「" + modeLabel(job.mode) + "」排行榜！目前排名第 " + rank +
-        " 名（共 " + modeTotal + " 筆紀錄）"
-      : "已儲存到「" + modeLabel(job.mode) + "」排行榜！";
+    var rankEl = $("finish-rank");
+    if (rankLines.length > 0){
+      rankEl.innerHTML = rankLines.join("");
+      rankEl.classList.remove("hidden");
+    } else {
+      rankEl.classList.add("hidden");
+    }
+    var msg = "已儲存到「" + modeLabel(job.mode) + "」排行榜！";
     if (job.allClear && job.allClearDone){
       var runs = countCompletions(job.faceIndex, "allclear");
       msg += " 🏆 全破關成績也已儲存" +
@@ -1428,6 +1464,9 @@ function saveResult(){
     if (countCompletions(job.faceIndex, job.mode) === null)
       $("finish-completions").textContent =
         "🏆 你完成了「" + modeLabel(job.mode) + "」！";
+    /* Not saved yet, so there is no collected rank to show; a retry
+       that lands fills it in. */
+    $("finish-rank").classList.add("hidden");
     $("save-status").textContent = "";
     var e = $("save-error");
     /* Only reached after all SAVE_ATTEMPTS automatic retries failed. */
@@ -1537,7 +1576,9 @@ function allClearRowHtml(entry, idx){
             : ' · 總用時 ' + formatTime(entry.solveSeconds)) +
           (entry.createdAt ? ' · ' + esc(formatDate(entry.createdAt)) : "") +
           '</p>' +
-        messageHtml(entry, state.tab === "fastest" && idx < 3) +
+        /* A message earned in the top 3 stays visible while the
+           record is anywhere in the fastest top 10. */
+        messageHtml(entry, state.tab === "fastest" && idx < 10) +
       '</div>' +
       '<div class="score">' + scoreHtml + '</div>' +
     '</li>';
@@ -1568,8 +1609,11 @@ function rowHtml(row, idx){
           ' · 提示 ' + row.hints + ' 次' +
           (row.shuffles > 0 ? ' · 洗牌 ' + row.shuffles + ' 次' : "") +
           (row.createdAt ? ' · ' + esc(formatDate(row.createdAt)) : "") + '</p>' +
+        /* Recent shows every message; fastest shows a message
+           anywhere in the top 10, so one earned in the top 3 stays
+           visible even after being pushed down to 4th–10th. */
         messageHtml(row, state.tab === "recent" ||
-          (state.tab === "fastest" && idx < 3)) +
+          (state.tab === "fastest" && idx < 10)) +
       '</div>' +
       '<div class="score">' + scoreHtml + '</div>' +
     '</li>';
@@ -1582,7 +1626,7 @@ function renderLeaderboard(){
   $("board-sub").textContent = state.tab === "best"
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
-    ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名，前三筆紀錄可以留下留言（最多 50 字）；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言"
+    ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名；完成當下擠進前三筆可以留下留言（最多 50 字），留言之後一直保留，就算被擠到第 4～10 名也還看得到；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言，留言同樣保留到前 10 名"
     : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡全部看得到（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
