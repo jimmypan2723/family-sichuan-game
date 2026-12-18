@@ -314,11 +314,14 @@
     計時會停止，按「進入下一關」才繼續計時，休息時間不計入總用時；
     中途換臉、離開，或從非原始關卡開始，就不算全破關挑戰。
     全破關成績以四關總分／總用時排名，每一列都看得到各關明細，
-    單關成績也會照常存進各自關卡的排行榜。</p>
+    單關成績也會照常存進各自關卡的排行榜。
+    「每人最高分」每人只顯示自己最好的一次；「最快完成」則每一筆紀錄
+    都列出排名，同一人多次都列，各關卡與全破關區都依用時排序顯示前 10 名。</p>
     <p>前三名留言：完成任一關卡或全破關後，如果這次成績以完成時間計算
-    擠進該關卡（或全破關）「最快完成」的前三名，完成視窗會出現留言框，
+    擠進該關卡（或全破關）「最快完成」的前三筆紀錄（不分人，同一人
+    多次都算），完成視窗會出現留言框，
     可以留一句最多 50 字的話，也可以略過。留言會顯示在「最快完成」
-    各區前三名的旁邊，「最近紀錄」裡每一筆留言也都看得到。</p>
+    各區前三筆紀錄的旁邊，「最近紀錄」裡每一筆留言也都看得到。</p>
   </details>
 </main>
 
@@ -1134,17 +1137,12 @@ function fastestRankSingle(mode, id){
   return null;
 }
 /* Fastest rank of one saved all-clear run, matching the 全破關 section
-   of 「最快完成」: each face shows only its quickest run, so a run that
-   is not its face's quickest is not on that board and cannot qualify. */
+   of 「最快完成」: every run is listed and ranked on its own (the same
+   person can hold several places), so any run in the top 3 records —
+   regardless of whose — qualifies for a message. */
 function fastestRankAllClear(id){
   if (!state.scores || !id) return null;
-  var bestByFace = {};
-  state.scores.filter(function(r){ return r.mode === "allclear"; })
-    .forEach(function(r){
-      var cur = bestByFace[r.faceIndex];
-      if (!cur || compareFastest(r, cur) < 0) bestByFace[r.faceIndex] = r;
-    });
-  var sorted = Object.keys(bestByFace).map(function(k){ return bestByFace[k]; })
+  var sorted = state.scores.filter(function(r){ return r.mode === "allclear"; })
     .sort(compareFastest);
   for (var i = 0; i < sorted.length; i++)
     if (sorted[i].id === id) return i + 1;
@@ -1463,37 +1461,46 @@ function modeRows(mode){
       })
       .sort(function(a, b){ return b.score - a.score || a.solveSeconds - b.solveSeconds; });
   }
+  /* Fastest: every record is listed and ranked on its own — the same
+     person can appear several times — top 10 by time. */
   return rows.slice()
     .sort(compareFastest)
-    .slice(0, 20);
+    .slice(0, 10);
 }
 /* 全破關: only continuous all-clear runs (mode=allclear records) —
    started at the original level and finished center, split and
    gravity in order, resting between levels with the clock stopped.
    Playing each level once at separate times does not count, and old
    single-level records are never combined into a run. Best tab shows
-   each face's highest run total; fastest tab each face's quickest
-   run total time. */
+   each face's highest run total (one row per person); fastest tab
+   lists every run ranked by total time (the same person can appear
+   several times), top 10. */
 function allClearRows(){
   var runs = (state.scores || []).filter(function(r){ return r.mode === "allclear"; });
-  var bestByFace = {}, runsByFace = {};
+  var runsByFace = {};
   runs.forEach(function(r){
     runsByFace[r.faceIndex] = (runsByFace[r.faceIndex] || 0) + 1;
+  });
+  if (state.tab === "fastest"){
+    return runs.slice()
+      .sort(compareFastest)
+      .slice(0, 10)
+      .map(function(r){
+        return Object.assign({}, r, { runs: runsByFace[r.faceIndex] });
+      });
+  }
+  var bestByFace = {};
+  runs.forEach(function(r){
     var cur = bestByFace[r.faceIndex];
-    var better = !cur || (state.tab === "fastest"
-      ? r.solveSeconds < cur.solveSeconds ||
-        (r.solveSeconds === cur.solveSeconds && r.score > cur.score)
-      : r.score > cur.score ||
-        (r.score === cur.score && r.solveSeconds < cur.solveSeconds));
+    var better = !cur || r.score > cur.score ||
+      (r.score === cur.score && r.solveSeconds < cur.solveSeconds);
     if (better) bestByFace[r.faceIndex] = r;
   });
   return Object.keys(bestByFace).map(function(k){
       return Object.assign({}, bestByFace[k], { runs: runsByFace[k] });
     })
     .sort(function(a, b){
-      return state.tab === "fastest"
-        ? compareFastest(a, b)
-        : b.score - a.score || a.solveSeconds - b.solveSeconds;
+      return b.score - a.score || a.solveSeconds - b.solveSeconds;
     });
 }
 function messageHtml(row, show){
@@ -1575,7 +1582,7 @@ function renderLeaderboard(){
   $("board-sub").textContent = state.tab === "best"
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
-    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面，前三名可以留下留言（最多 50 字）；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總用時排名（換關休息不計時），前三名也可以留言"
+    ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名，前三筆紀錄可以留下留言（最多 50 字）；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言"
     : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡全部看得到（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
@@ -1618,6 +1625,9 @@ function renderLeaderboard(){
       inner + "</section>";
   });
   var cleared = allClearRows();
+  var clearedRuns = state.scores.filter(function(r){ return r.mode === "allclear"; });
+  var clearedPeople = {};
+  clearedRuns.forEach(function(r){ clearedPeople[r.faceIndex] = true; });
   var clearedInner = cleared.length === 0
     ? '<p class="empty-box">還沒有人全破關 — 從原始關卡開始，' +
       '連續完成集中、分開、重力（換關可以休息，計時會停止），就會出現在這裡！</p>'
@@ -1627,11 +1637,14 @@ function renderLeaderboard(){
   sections.push(
     '<section class="mode-section all-clear">' +
     '<h3 class="serif"><span>🏆「全破關」</span>' +
-    '<span class="mode-count">' + cleared.length + ' 人全破關</span></h3>' +
+    '<span class="mode-count">' + Object.keys(clearedPeople).length +
+    ' 人全破關 · 共 ' + clearedRuns.length + ' 筆紀錄</span></h3>' +
     '<p class="all-clear-note">從原始開始連續闖完原始→集中→分開→重力才算全破關' +
     '（換關可休息，休息不計時），依' +
-    (state.tab === "fastest" ? "全破關總用時" : "全破關總分") +
-    '排名，每人顯示自己最好的一次</p>' + clearedInner + "</section>");
+    (state.tab === "fastest"
+      ? "全破關總用時排名，每一筆紀錄都列出（同一人多次都列），顯示前 10 名"
+      : "全破關總分排名，每人顯示自己最好的一次") +
+    '</p>' + clearedInner + "</section>");
   body.innerHTML = sections.join("");
 }
 function loadScores(){
