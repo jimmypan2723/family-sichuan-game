@@ -425,6 +425,31 @@ function docToRow(doc){
     createdAt: fieldValue(f.createdAt) || doc.createTime || null
   };
 }
+/* A score whose save response was lost used to be re-posted on retry,
+   leaving two identical records seconds apart (the first gravity
+   finish showed up as the 2nd completion). Collapse records for the
+   same face and level with identical score/time/moves/hints/shuffles
+   created within a minute — that is one game saved twice, not two
+   games — keeping the earliest. Display/counting only; the stored
+   data itself is never rewritten or deleted. */
+function dedupeScores(rows){
+  var sorted = rows.slice().sort(function(a, b){
+    return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+  });
+  var kept = [];
+  sorted.forEach(function(r){
+    var dup = kept.some(function(k){
+      if (k.faceIndex !== r.faceIndex || k.mode !== r.mode ||
+          k.score !== r.score || k.solveSeconds !== r.solveSeconds ||
+          k.moves !== r.moves || k.hints !== r.hints ||
+          k.shuffles !== r.shuffles) return false;
+      var dt = Math.abs(new Date(r.createdAt) - new Date(k.createdAt)) / 1000;
+      return isFinite(dt) && dt <= 60;
+    });
+    if (!dup) kept.push(r);
+  });
+  return kept;
+}
 function fetchScores(){
   /* Page through every record (300 at a time) so each face's completion
      count is exact and the recent tab really shows the latest 300. */
@@ -432,8 +457,11 @@ function fetchScores(){
   function fetchPage(pageToken){
     var url = SCORES_URL + "?pageSize=300&key=" + FIREBASE.apiKey +
       (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : "");
-    return fetch(url)
+    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = controller ? setTimeout(function(){ controller.abort(); }, 20000) : null;
+    return fetch(url, controller ? { signal: controller.signal } : undefined)
       .then(function(res){
+        if (timer) clearTimeout(timer);
         if (!res.ok) throw new Error("HTTP " + res.status);
         return res.json();
       })
@@ -444,12 +472,26 @@ function fetchScores(){
                  typeof r.moves === "number";
         }));
         if (data.nextPageToken && all.length < 3000) return fetchPage(data.nextPageToken);
-        return all;
+        return dedupeScores(all);
+      })
+      .catch(function(err){
+        if (timer) clearTimeout(timer);
+        throw err;
       });
   }
   return fetchPage(null);
 }
-function postScore(rec){
+function newGameId(){
+  return "g" + Date.now().toString(36) + "-" +
+    Math.random().toString(36).slice(2, 10) +
+    Math.random().toString(36).slice(2, 10);
+}
+/* Saving is idempotent per finished game: the caller passes a
+   deterministic documentId derived from that game's id, so retrying
+   after a lost response (the record landed but the reply never
+   arrived) hits Firestore's 409 ALREADY_EXISTS instead of writing a
+   second identical record. A 409 therefore means "already saved". */
+function postScore(rec, documentId){
   var fields = {};
   ["faceIndex","score","solveSeconds","moves","hints","shuffles"].forEach(function(k){
     fields[k] = { integerValue: String(rec[k]) };
@@ -460,14 +502,30 @@ function postScore(rec){
     fields[leg.mode + "Seconds"] = { integerValue: String(leg.seconds) };
   });
   fields.createdAt = { timestampValue: new Date().toISOString() };
-  return fetch(SCORES_URL + "?key=" + FIREBASE.apiKey, {
+  var url = SCORES_URL + "?key=" + FIREBASE.apiKey +
+    (documentId ? "&documentId=" + encodeURIComponent(documentId) : "");
+  var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, 20000) : null;
+  return fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ fields: fields })
+    body: JSON.stringify({ fields: fields }),
+    signal: controller ? controller.signal : undefined
   }).then(function(res){
+    if (timer) clearTimeout(timer);
+    if (res.status === 409 && documentId){
+      return fetch(SCORES_URL + "/" + encodeURIComponent(documentId) +
+                   "?key=" + FIREBASE.apiKey)
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(doc){ return doc ? docToRow(doc) : { id: documentId }; })
+        .catch(function(){ return { id: documentId }; });
+    }
     if (!res.ok) throw new Error("HTTP " + res.status);
-    return res.json();
-  }).then(function(doc){ return docToRow(doc); });
+    return res.json().then(function(doc){ return docToRow(doc); });
+  }).catch(function(err){
+    if (timer) clearTimeout(timer);
+    throw err;
+  });
 }
 
 /* ---------- game logic ---------- */
@@ -660,6 +718,8 @@ var state = {
      mid-run ends the run, as it should. */
   challenge: null,
   saving: false,
+  gameId: null,        /* unique id of the current game instance */
+  saveJob: null,       /* the one save job for the finished game */
   seedChecked: false
 };
 
@@ -825,6 +885,8 @@ function startGame(opts){
   state.allClearSaved = false;
   state.pendingAllClear = null;
   state.saving = false;
+  state.gameId = newGameId();
+  state.saveJob = null;
   /* The solve timer starts the moment the game starts. */
   state.startedAt = Date.now();
   state.ticks = 0;
@@ -1020,41 +1082,73 @@ function showFinish(){
   }
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
+  setSaveButtonsDisabled(false);
   $("save-status").textContent = "儲存成績中…";
   $("finish-overlay").classList.remove("hidden");
 }
+function setSaveButtonsDisabled(disabled){
+  ["retry-save-btn", "next-btn", "again-btn", "view-board-btn"].forEach(function(id){
+    $(id).disabled = disabled;
+  });
+}
 function saveResult(){
-  if (!state.finished || state.playerFace === null || state.saving) return;
+  if (!state.finished || state.playerFace === null) return;
+  /* Exactly one save job per finished game, snapshotted so retry /
+     next-level / replay can never re-post this game's result or mix
+     it up with the next game's. The job's document ids are derived
+     from the game id, so even a retry after a lost response cannot
+     create a duplicate record (see postScore). */
+  if (!state.saveJob || state.saveJob.gameId !== state.gameId){
+    state.saveJob = {
+      gameId: state.gameId,
+      faceIndex: state.playerFace,
+      mode: state.gameMode,
+      finished: Object.assign({}, state.finished),
+      allClear: state.pendingAllClear
+        ? Object.assign({}, state.pendingAllClear) : null,
+      singleDone: false, allClearDone: false,
+      singleId: null, allClearId: null,
+      saving: false, done: false
+    };
+  }
+  var job = state.saveJob;
+  if (job.saving || job.done) return;
+  job.saving = true;
   state.saving = true;
+  setSaveButtonsDisabled(true);
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
   $("save-status").textContent = "儲存成績中…";
   /* The single-level result always saves to its own level; a finished
      all-clear run additionally saves one mode=allclear record with the
      four-leg totals and per-leg detail. Retry only re-posts whichever
-     part has not landed yet. */
+     part has not landed yet, under the same document id. */
   var chain = Promise.resolve();
-  if (!state.singleSaved){
+  if (!job.singleDone){
     chain = chain.then(function(){
       return postScore({
-        faceIndex: state.playerFace,
-        score: state.finished.score,
-        solveSeconds: state.finished.seconds,
-        moves: state.finished.moves,
-        hints: state.finished.hints,
-        shuffles: state.finished.shuffles,
-        mode: state.gameMode
-      }).then(function(row){
-        state.singleSaved = true;
-        state.savedId = row.id;
+        faceIndex: job.faceIndex,
+        score: job.finished.score,
+        solveSeconds: job.finished.seconds,
+        moves: job.finished.moves,
+        hints: job.finished.hints,
+        shuffles: job.finished.shuffles,
+        mode: job.mode
+      }, job.gameId + "-" + job.mode).then(function(row){
+        job.singleDone = true;
+        job.singleId = row.id;
+        if (state.saveJob === job){
+          state.singleSaved = true;
+          state.savedId = row.id;
+        }
       });
     });
   }
-  if (state.pendingAllClear && !state.allClearSaved){
+  if (job.allClear && !job.allClearDone){
     chain = chain.then(function(){
-      var ac = state.pendingAllClear;
+      var ac = job.allClear;
       return postScore({
-        faceIndex: state.playerFace,
+        faceIndex: job.faceIndex,
         score: ac.score,
         solveSeconds: ac.seconds,
         moves: ac.moves,
@@ -1062,45 +1156,60 @@ function saveResult(){
         shuffles: ac.shuffles,
         mode: "allclear",
         legs: ac.legs
-      }).then(function(row){
-        state.allClearSaved = true;
-        state.savedAllClearId = row.id;
+      }, job.gameId + "-allclear").then(function(row){
+        job.allClearDone = true;
+        job.allClearId = row.id;
+        if (state.saveJob === job){
+          state.allClearSaved = true;
+          state.savedAllClearId = row.id;
+        }
       });
     });
   }
   chain.then(function(){
+    return loadScores();
+  }).then(function(){
+    job.saving = false;
+    job.done = true;
+    if (state.saveJob !== job) return;
     state.saving = false;
-    return loadScores().then(function(){
-      var completions = countCompletions(state.playerFace, state.gameMode);
-      if (completions !== null) renderFinishCompletions(Math.max(1, completions));
-      var rank = null, modeTotal = 0;
-      if (state.scores){
-        var sorted = state.scores
-          .filter(function(r){ return r.mode === state.gameMode; })
-          .sort(function(a, b){ return b.score - a.score; });
-        modeTotal = sorted.length;
-        for (var i = 0; i < sorted.length; i++)
-          if (sorted[i].id === state.savedId){ rank = i + 1; break; }
-      }
-      var msg = rank
-        ? "已儲存到「" + modeLabel(state.gameMode) + "」排行榜！目前排名第 " + rank +
-          " 名（共 " + modeTotal + " 筆紀錄）"
-        : "已儲存到「" + modeLabel(state.gameMode) + "」排行榜！";
-      if (state.pendingAllClear && state.allClearSaved){
-        var runs = countCompletions(state.playerFace, "allclear");
-        msg += " 🏆 全破關成績也已儲存" +
-          (runs ? "，這是你第 " + runs + " 次全破關！" : "！");
-      }
-      $("save-status").textContent = msg;
-    });
+    setSaveButtonsDisabled(false);
+    /* Counted from the freshly loaded, de-duplicated leaderboard, so
+       this game counts exactly once. */
+    var completions = countCompletions(job.faceIndex, job.mode);
+    if (completions !== null) renderFinishCompletions(Math.max(1, completions));
+    var rank = null, modeTotal = 0;
+    if (state.scores){
+      var sorted = state.scores
+        .filter(function(r){ return r.mode === job.mode; })
+        .sort(function(a, b){ return b.score - a.score; });
+      modeTotal = sorted.length;
+      for (var i = 0; i < sorted.length; i++)
+        if (sorted[i].id === job.singleId){ rank = i + 1; break; }
+    }
+    var msg = rank
+      ? "已儲存到「" + modeLabel(job.mode) + "」排行榜！目前排名第 " + rank +
+        " 名（共 " + modeTotal + " 筆紀錄）"
+      : "已儲存到「" + modeLabel(job.mode) + "」排行榜！";
+    if (job.allClear && job.allClearDone){
+      var runs = countCompletions(job.faceIndex, "allclear");
+      msg += " 🏆 全破關成績也已儲存" +
+        (runs ? "，這是你第 " + runs + " 次全破關！" : "！");
+    }
+    $("save-status").textContent = msg;
   }).catch(function(err){
+    job.saving = false;
+    if (state.saveJob !== job) return;
     state.saving = false;
-    if (countCompletions(state.playerFace, state.gameMode) === null)
+    setSaveButtonsDisabled(false);
+    if (countCompletions(job.faceIndex, job.mode) === null)
       $("finish-completions").textContent =
-        "🏆 你完成了「" + modeLabel(state.gameMode) + "」！";
+        "🏆 你完成了「" + modeLabel(job.mode) + "」！";
     $("save-status").textContent = "";
     var e = $("save-error");
-    e.textContent = "儲存失敗（" + err.message + "），請檢查網路後再試一次。";
+    e.textContent = "儲存失敗（" +
+      (err && err.name === "AbortError" ? "儲存逾時" : err.message) +
+      "），請檢查網路後再按「再儲存一次」。重試不會重複記錄這一局。";
     e.classList.remove("hidden");
     $("retry-save-btn").classList.remove("hidden");
   });
@@ -1305,7 +1414,7 @@ function loadScores(){
                r.solveSeconds === SEED.solveSeconds && r.mode === "original";
       });
       if (!hasSeed){
-        return postScore(SEED).then(function(){ return loadScores(); })
+        return postScore(SEED, "seed-pan-first-score").then(function(){ return loadScores(); })
           .catch(function(){ /* seed retry happens on next page load */ });
       }
     }
@@ -1371,6 +1480,7 @@ function syncModePicker(){
   });
 }
 $("next-btn").addEventListener("click", function(){
+  if (state.saving) return;   /* let this game's save land first */
   /* Same face, straight into the next level in the sequence. If an
      all-clear run is in progress this continues it (rest over, the
      clock starts again now); wrapping back to the original level
@@ -1384,12 +1494,14 @@ $("next-btn").addEventListener("click", function(){
   startGame({ keepChallenge: continuing });
 });
 $("again-btn").addEventListener("click", function(){
+  if (state.saving) return;
   state.mode = state.gameMode;
   syncModePicker();
   startGame();
 });
 $("retry-save-btn").addEventListener("click", saveResult);
 $("view-board-btn").addEventListener("click", function(){
+  if (state.saving) return;
   /* Leaving the finish dialog for the leaderboard ends any run in
      progress (a completed all-clear is already saved by then). */
   if (!state.pendingAllClear) state.challenge = null;
