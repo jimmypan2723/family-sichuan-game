@@ -135,6 +135,7 @@
   .tabs button[aria-selected="true"]{background:var(--felt);color:var(--cream)}
   .board-sub{color:var(--dim);font-size:.875rem;margin:.5rem 0 0}
   .refresh-row{margin-top:.5rem;display:flex;justify-content:flex-end}
+  .load-more-row{margin-top:.75rem;display:flex;justify-content:center}
   .refresh-btn{border:1px solid var(--border);background:var(--surface);border-radius:999px;
     padding:.375rem .875rem;font-size:.875rem;font-weight:700}
   .empty-box{margin-top:1.5rem;border:1px dashed var(--border);background:var(--surface);
@@ -434,8 +435,11 @@ var FIREBASE = {
   messagingSenderId: "611514128816",
   appId: "1:611514128816:web:ccc7ad3bbf64054cdede75"
 };
-var SCORES_URL = "https://firestore.googleapis.com/v1/projects/" + FIREBASE.projectId +
-  "/databases/(default)/documents/scores";
+var DOCUMENTS_URL = "https://firestore.googleapis.com/v1/projects/" +
+  FIREBASE.projectId + "/databases/(default)/documents";
+var SCORES_URL = DOCUMENTS_URL + "/scores";
+var QUERY_URL = DOCUMENTS_URL + ":runQuery";
+var AGGREGATION_URL = DOCUMENTS_URL + ":runAggregationQuery";
 
 /* Pan's first score — seeded into Firestore if it is not there yet. */
 var SEED = { faceIndex: 2, score: 8720, solveSeconds: 128, moves: 24, hints: 0, shuffles: 0, mode: "original" };
@@ -451,7 +455,7 @@ function fieldValue(f){
 function numField(f, name){
   /* The score collection is publicly writable, so never trust a field's
      type: anything that is not a finite number becomes null (and the
-     row is dropped by the filter in fetchScores). This keeps stored
+     row is dropped by the validRow filter). This keeps stored
      strings out of the leaderboard's innerHTML. */
   var v = fieldValue(f[name]);
   return typeof v === "number" && isFinite(v) ? Math.round(v) : null;
@@ -517,40 +521,224 @@ function dedupeScores(rows){
   });
   return kept;
 }
-function fetchScores(){
-  /* Page through every record (300 at a time) so each face's completion
-     count is exact and the recent tab really shows the latest 300. */
-  var all = [];
-  function fetchPage(pageToken){
-    var url = SCORES_URL + "?pageSize=300&key=" + FIREBASE.apiKey +
-      (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : "");
-    var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = controller ? setTimeout(function(){ controller.abort(); }, 20000) : null;
-    return fetch(url, controller ? { signal: controller.signal } : undefined)
-      .then(function(res){
-        if (timer) clearTimeout(timer);
-        if (!res.ok){
-          var err = new Error("HTTP " + res.status);
-          err.status = res.status;
-          throw err;
-        }
-        return res.json();
-      })
-      .then(function(data){
-        all = all.concat((data.documents || []).map(docToRow).filter(function(r){
-          return typeof r.faceIndex === "number" && r.faceIndex >= 0 && r.faceIndex < FACES.length &&
-                 typeof r.score === "number" && typeof r.solveSeconds === "number" &&
-                 typeof r.moves === "number";
-        }));
-        if (data.nextPageToken && all.length < 3000) return fetchPage(data.nextPageToken);
-        return dedupeScores(all);
-      })
-      .catch(function(err){
-        if (timer) clearTimeout(timer);
+/* ---------- bounded leaderboard queries ----------
+   Firestore's free tier allows 50,000 document reads a day, and a
+   query is charged one read per document it returns — so the board
+   must never read the whole collection, and must not refresh on a
+   timer. One refresh now costs, at most:
+     - latest 100 records (orderBy createdAt desc) + 1 count query;
+     - while the collection is still small (<= 220 records) one more
+       page of older records, so everything stays exact;
+     - once it grows past that, instead of reading everything:
+       fastest 50 (orderBy solveSeconds asc) and highest-score 60
+       (orderBy score desc) to fill the 最快完成 / 每人最高分 sections,
+       plus one count query per level for exact totals — about 215
+       reads worst case, however large the collection gets.
+   Every query orders/filters on a single field only, so Firestore's
+   automatic single-field indexes cover them all; no composite index
+   needs to be created by hand. (Per-level "where mode == X order by
+   time" would need a composite index, which is why fastest/best are
+   fetched across all levels and grouped here instead. Records from
+   before levels existed have no mode field and count as 原始, which
+   the cross-level queries include naturally; the 原始 total is the
+   overall total minus the other four levels' counts.)
+   Count (aggregation) queries are charged about one read each at
+   this scale. If a count query ever fails, totals fall back to the
+   loaded records and the board still works. */
+var RECENT_PAGE = 100;
+var COMPLETE_MAX = 220;
+var FASTEST_LIMIT = 50;
+var BEST_LIMIT = 60;
+function validRow(r){
+  return typeof r.faceIndex === "number" && r.faceIndex >= 0 &&
+    r.faceIndex < FACES.length && typeof r.score === "number" &&
+    typeof r.solveSeconds === "number" && typeof r.moves === "number";
+}
+function queryFetch(url, body){
+  var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, 20000) : null;
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: controller ? controller.signal : undefined
+  }).then(function(res){
+    if (timer) clearTimeout(timer);
+    if (!res.ok){
+      var err = new Error("HTTP " + res.status);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }).catch(function(err){
+    if (timer) clearTimeout(timer);
+    throw err;
+  });
+}
+function docsToResult(docs){
+  var last = docs.length ? docs[docs.length - 1] : null;
+  return {
+    rawCount: docs.length,
+    rows: docs.map(docToRow).filter(validRow),
+    lastCreatedAt: last ? fieldValue((last.fields || {}).createdAt) : null
+  };
+}
+function runQuery(structuredQuery){
+  return queryFetch(QUERY_URL + "?key=" + FIREBASE.apiKey,
+    { structuredQuery: structuredQuery }).then(function(data){
+    var docs = (Array.isArray(data) ? data : [])
+      .filter(function(item){ return item && item.document; })
+      .map(function(item){ return item.document; });
+    return docsToResult(docs);
+  });
+}
+function scoresQuery(orderField, direction, limit, where){
+  var q = {
+    from: [{ collectionId: "scores" }],
+    orderBy: [{ field: { fieldPath: orderField }, direction: direction }],
+    limit: limit
+  };
+  if (where) q.where = where;
+  return q;
+}
+function recentQuery(limit, beforeCursor){
+  /* Older page: createdAt < cursor, same field as the ordering, so
+     still a single-field index. */
+  return scoresQuery("createdAt", "DESCENDING", limit, beforeCursor ? {
+    fieldFilter: {
+      field: { fieldPath: "createdAt" }, op: "LESS_THAN",
+      value: { timestampValue: beforeCursor }
+    }
+  } : null);
+}
+/* Exact record count (overall, or one level) via an aggregation
+   query — about one read at this scale. Resolves to null on any
+   failure so callers can fall back to the loaded records. */
+function countQuery(mode){
+  var q = { from: [{ collectionId: "scores" }] };
+  if (mode) q.where = { fieldFilter: {
+    field: { fieldPath: "mode" }, op: "EQUAL",
+    value: { stringValue: mode }
+  } };
+  return queryFetch(AGGREGATION_URL + "?key=" + FIREBASE.apiKey, {
+    structuredAggregationQuery: {
+      structuredQuery: q,
+      aggregations: [{ count: {}, alias: "total" }]
+    }
+  }).then(function(data){
+    var field = data && data[0] && data[0].result &&
+      data[0].result.aggregateFields && data[0].result.aggregateFields.total;
+    var v = fieldValue(field);
+    return typeof v === "number" && isFinite(v) ? v : null;
+  }).catch(function(){ return null; });
+}
+/* Fallback if runQuery is ever unavailable (but not on quota 429,
+   where retrying another way would only fail again): one bounded
+   page from the list endpoint, newest first. */
+function fetchRecentList(limit){
+  function list(orderBy){
+    var url = SCORES_URL + "?pageSize=" + limit + "&key=" + FIREBASE.apiKey +
+      (orderBy ? "&orderBy=" + encodeURIComponent(orderBy) : "");
+    return fetch(url).then(function(res){
+      if (!res.ok){
+        var err = new Error("HTTP " + res.status);
+        err.status = res.status;
         throw err;
-      });
+      }
+      return res.json();
+    }).then(function(data){ return docsToResult(data.documents || []); });
   }
-  return fetchPage(null);
+  return list("createdAt desc").catch(function(err){
+    if (err && err.status === 429) throw err;
+    return list(null);
+  });
+}
+function fetchRecent(limit, beforeCursor){
+  return runQuery(recentQuery(limit, beforeCursor)).catch(function(err){
+    if ((err && err.status === 429) || beforeCursor) throw err;
+    return fetchRecentList(limit);
+  });
+}
+function unionRows(arrays){
+  var byId = {}, out = [];
+  arrays.forEach(function(rows){
+    rows.forEach(function(r){
+      if (r.id && byId[r.id]) return;
+      if (r.id) byId[r.id] = true;
+      out.push(r);
+    });
+  });
+  return dedupeScores(out);
+}
+/* One bounded board refresh; see the read budget above. Returns the
+   union of loaded rows plus meta describing how complete it is:
+   complete = every stored record is loaded (exact counts/ranks);
+   otherwise totalCount/modeCounts still come from count queries and
+   recentHasMore/recentCursor drive the 載入更早的紀錄 button. */
+function fetchBoard(){
+  return Promise.all([fetchRecent(RECENT_PAGE, null), countQuery(null)])
+    .then(function(res){
+      var recent = res[0], total = res[1];
+      var meta = {
+        complete: false, totalCount: total, modeCounts: null,
+        recentCursor: recent.lastCreatedAt, recentHasMore: false,
+        recentLimit: RECENT_PAGE
+      };
+      function finish(arrays){
+        return { rows: unionRows(arrays), meta: meta };
+      }
+      function supplements(baseArrays){
+        /* Fastest/best across all levels, grouped per level when
+           rendering; a failed supplement only means that section
+           relies on the recent page, so failures are swallowed. */
+        function swallow(p){ return p.catch(function(){ return null; }); }
+        return Promise.all([
+          swallow(runQuery(scoresQuery("solveSeconds", "ASCENDING", FASTEST_LIMIT))),
+          swallow(runQuery(scoresQuery("score", "DESCENDING", BEST_LIMIT))),
+          countQuery("center"), countQuery("split"),
+          countQuery("gravity"), countQuery("allclear")
+        ]).then(function(r){
+          var counts = { original: null, center: r[2], split: r[3],
+                         gravity: r[4], allclear: r[5] };
+          if (total !== null && counts.center !== null &&
+              counts.split !== null && counts.gravity !== null &&
+              counts.allclear !== null){
+            /* Legacy records have no mode field and are 原始. */
+            counts.original = Math.max(0, total - counts.center -
+              counts.split - counts.gravity - counts.allclear);
+          }
+          meta.modeCounts = counts;
+          return finish(baseArrays.concat([
+            r[0] ? r[0].rows : [], r[1] ? r[1].rows : []]));
+        });
+      }
+      var haveAll = total !== null
+        ? recent.rawCount >= total
+        : recent.rawCount < RECENT_PAGE;
+      if (haveAll){
+        meta.complete = true;
+        if (total === null) meta.totalCount = recent.rawCount;
+        meta.recentLimit = Math.max(RECENT_PAGE, meta.totalCount || 0);
+        return finish([recent.rows]);
+      }
+      meta.recentHasMore = recent.rawCount >= RECENT_PAGE;
+      if (total !== null && total <= COMPLETE_MAX && recent.lastCreatedAt){
+        /* Still small: one older page makes the board exact for
+           about the same reads as the supplement queries. */
+        return fetchRecent(total - recent.rawCount, recent.lastCreatedAt)
+          .then(function(older){
+            if (recent.rawCount + older.rawCount >= total){
+              meta.complete = true;
+              meta.recentHasMore = false;
+              meta.recentLimit = total;
+              return finish([recent.rows, older.rows]);
+            }
+            return supplements([recent.rows, older.rows]);
+          })
+          .catch(function(){ return supplements([recent.rows]); });
+      }
+      return supplements([recent.rows]);
+    });
 }
 function newGameId(){
   return "g" + Date.now().toString(36) + "-" +
@@ -655,20 +843,26 @@ function patchMessageWithRetry(documentId, message, attempt){
 }
 
 /* ---------- leaderboard cache + fetch throttling ----------
-   Firestore's free tier allows 50,000 document reads a day, and one
-   full leaderboard load reads every record. Family playing a lot (plus
-   the old 30-second auto-refresh) burned through it and the board
-   showed 「排行榜載入失敗」 (HTTP 429 RESOURCE_EXHAUSTED). So: cache the
-   last good leaderboard in localStorage and show it immediately on
-   open, refresh in the background at most once a minute per session,
-   back off for minutes after a failure instead of hammering, and on
-   failure keep showing the cached board with a gentle notice. Saving
-   a score merges the saved row locally instead of re-reading the
-   whole collection. */
-var SCORES_CACHE_KEY = "family-sichuan-scores-v1";
-var SCORES_FRESH_MS = 60000;          /* don't re-fetch within a minute */
-var QUOTA_BACKOFF_MS = 5 * 60 * 1000; /* 429: wait 5 min before retrying */
-var ERROR_BACKOFF_MS = 60000;         /* other failures: wait a minute */
+   Firestore's free tier allows 50,000 document reads a day. The old
+   board re-read every record on a 60-second timer, so a few phones
+   left open burned the whole day's quota (HTTP 429) in an evening.
+   Now there is no timer at all:
+     - the last good board is cached in localStorage and shown
+       immediately on open (stale-while-revalidate);
+     - a refresh (bounded queries, see fetchBoard) happens only when
+       the cache is over 15 minutes old and the leaderboard is
+       actually on screen, or when someone taps 更新排行榜 (at most
+       once a minute);
+     - saving a score merges the saved row locally, no re-read;
+     - a hidden page never refreshes;
+     - after a failure (e.g. quota) it backs off instead of retrying
+       on every trigger, and keeps showing the cached board. */
+var SCORES_CACHE_KEY = "family-sichuan-scores-v2";
+var SCORES_CACHE_KEY_V1 = "family-sichuan-scores-v1";
+var SCORES_FRESH_MS = 15 * 60 * 1000;  /* cache younger than this: no fetch */
+var QUOTA_BACKOFF_MS = 15 * 60 * 1000; /* 429: wait 15 min before retrying */
+var ERROR_BACKOFF_MS = 2 * 60 * 1000;  /* other failures: wait 2 min */
+var MANUAL_COOLDOWN_MS = 60000;        /* manual refresh at most 1/min */
 function sanitizeCachedRow(r){
   if (!r || typeof r !== "object") return null;
   function num(v){ return typeof v === "number" && isFinite(v) ? Math.round(v) : null; }
@@ -692,15 +886,49 @@ function sanitizeCachedRow(r){
       row.solveSeconds === null || row.moves === null) return null;
   return row;
 }
+function sanitizeBoardMeta(m){
+  if (!m || typeof m !== "object") return null;
+  function num(v){
+    return typeof v === "number" && isFinite(v) && v >= 0 ? Math.round(v) : null;
+  }
+  var counts = null;
+  if (m.modeCounts && typeof m.modeCounts === "object"){
+    counts = {};
+    MODES.concat(["allclear"]).forEach(function(mode){
+      counts[mode] = num(m.modeCounts[mode]);
+    });
+  }
+  return {
+    complete: m.complete === true,
+    totalCount: num(m.totalCount),
+    modeCounts: counts,
+    recentCursor: typeof m.recentCursor === "string" ? m.recentCursor : null,
+    recentHasMore: m.recentHasMore === true,
+    recentLimit: num(m.recentLimit) || RECENT_PAGE
+  };
+}
 function loadScoresCache(){
   try {
     var raw = localStorage.getItem(SCORES_CACHE_KEY);
-    if (!raw) return null;
-    var data = JSON.parse(raw);
-    if (!data || !Array.isArray(data.rows)) return null;
-    var rows = data.rows.map(sanitizeCachedRow).filter(Boolean);
-    return { rows: dedupeScores(rows),
-             savedAt: typeof data.savedAt === "number" ? data.savedAt : null };
+    var data = raw ? JSON.parse(raw) : null;
+    if (!data || !Array.isArray(data.rows)){
+      /* v1 cache was a full-collection fetch: rows are usable as a
+         stale board, with no meta (treated as complete). */
+      raw = localStorage.getItem(SCORES_CACHE_KEY_V1);
+      data = raw ? JSON.parse(raw) : null;
+      if (!data || !Array.isArray(data.rows)) return null;
+      return {
+        rows: dedupeScores(data.rows.map(sanitizeCachedRow).filter(Boolean)),
+        fetchedAt: typeof data.savedAt === "number" ? data.savedAt : null,
+        meta: null
+      };
+    }
+    return {
+      rows: dedupeScores(data.rows.map(sanitizeCachedRow).filter(Boolean)),
+      fetchedAt: typeof data.fetchedAt === "number" ? data.fetchedAt
+        : typeof data.savedAt === "number" ? data.savedAt : null,
+      meta: sanitizeBoardMeta(data.meta)
+    };
   } catch (e){ return null; }
 }
 var CACHED_SCORES = loadScoresCache();
@@ -708,7 +936,12 @@ function persistScoresCache(){
   if (!state.scores) return;
   try {
     localStorage.setItem(SCORES_CACHE_KEY, JSON.stringify({
-      savedAt: state.scoresUpdatedAt || Date.now(), rows: state.scores
+      savedAt: Date.now(),
+      /* Freshness is judged by the last full fetch, not by local
+         merges, so saving a score does not postpone the next
+         refresh of everyone else's records. */
+      fetchedAt: state.lastFetchSucceededAt || state.scoresUpdatedAt,
+      rows: state.scores, meta: state.boardMeta
     }));
   } catch (e){ /* private mode / full storage: cache is best-effort */ }
 }
@@ -733,12 +966,20 @@ function mergeScoreRow(row){
     if (r.id === clean.id){ found = true; return clean; }
     return r;
   });
-  if (!found) state.scores.push(clean);
+  if (!found){
+    state.scores.push(clean);
+    /* A genuinely new record: keep the exact totals exact without
+       re-reading anything. (A 409 "already saved" row is found
+       above or was already counted, so it must not bump.) */
+    var meta = state.boardMeta;
+    if (meta){
+      if (typeof meta.totalCount === "number") meta.totalCount += 1;
+      if (meta.modeCounts &&
+          typeof meta.modeCounts[clean.mode] === "number")
+        meta.modeCounts[clean.mode] += 1;
+    }
+  }
   state.scores = dedupeScores(state.scores);
-  state.scoresUpdatedAt = Date.now();
-  /* The board is current as of this save; don't let the auto-refresh
-     re-read the collection right after it. */
-  state.lastFetchSucceededAt = state.scoresUpdatedAt;
   persistScoresCache();
   renderLeaderboard();
 }
@@ -920,14 +1161,16 @@ var state = {
   hintTimerId: null,
   tab: "best",
   scores: CACHED_SCORES ? CACHED_SCORES.rows : null, /* cache first */
+  boardMeta: CACHED_SCORES ? CACHED_SCORES.meta : null,
   scoresError: false,
   scoresErrorKind: null,   /* "quota" (429) or "error" */
-  scoresUpdatedAt: CACHED_SCORES ? CACHED_SCORES.savedAt : null,
+  scoresUpdatedAt: CACHED_SCORES ? CACHED_SCORES.fetchedAt : null,
   scoresLoading: false,
   scoresLoadPromise: null, /* in-flight load, shared by all callers */
+  recentLoading: false,    /* 載入更早的紀錄 in flight */
   lastFetchStartedAt: 0,
-  lastFetchSucceededAt: CACHED_SCORES && CACHED_SCORES.savedAt
-    ? CACHED_SCORES.savedAt : 0,
+  lastFetchSucceededAt: CACHED_SCORES && CACHED_SCORES.fetchedAt
+    ? CACHED_SCORES.fetchedAt : 0,
   nextFetchAllowedAt: 0,   /* failure backoff deadline */
   savedId: null,
   savedAllClearId: null,
@@ -1243,37 +1486,61 @@ function compareFastest(a, b){
   return a.solveSeconds - b.solveSeconds || b.score - a.score ||
     String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
 }
-/* Fastest rank of one saved record among every collected record of
-   its level (or of all 全破關 runs), using the exact 「最快完成」
+/* Fastest rank of a result among every collected record of its
+   level (or of all 全破關 runs), using the exact 「最快完成」
    ordering: every record ranked on its own, same person multiple
-   times. Returns { rank, total, percent } — percent is the share of
-   collected records this result sits within, rounded up so it is
-   never understated (3rd of 54 → 約前 6%) — or null if the record is
-   not in the loaded records. */
+   times. While the whole collection is loaded (boardMeta.complete)
+   the rank and total are exact. Once the collection outgrows the
+   bounded refresh, the total still comes from the count query and
+   the rank is estimated: loaded records faster than this result,
+   plus the same share of the unloaded records. Returns
+   { rank, total, percent, exact, fasterLoaded } — percent is the
+   share of collected records this result sits within, rounded up
+   so it is never understated (3rd of 54 → 約前 6%) — or null if no
+   records are loaded. fasterLoaded (loaded records strictly ahead)
+   is what top-3 message eligibility uses: the fastest-50 query
+   means a genuinely top-3 time is essentially always loaded. */
+function rankEstimate(mode, seconds, score, createdAt, excludeId, meCounted){
+  if (!state.scores) return null;
+  var loaded = state.scores.filter(function(r){
+    return r.mode === mode && r.id !== excludeId;
+  });
+  var me = { id: "__just_finished__", solveSeconds: seconds, score: score,
+             createdAt: createdAt || new Date().toISOString() };
+  var fasterLoaded = loaded.filter(function(r){
+    return compareFastest(r, me) < 0;
+  }).length;
+  var meta = state.boardMeta;
+  var complete = !meta || meta.complete;
+  var countedTotal = meta && meta.modeCounts &&
+    typeof meta.modeCounts[mode] === "number" ? meta.modeCounts[mode] : null;
+  /* meCounted: this result is already inside countedTotal (saved and
+     merged, which bumps the count); otherwise it adds one. */
+  var total = countedTotal !== null
+    ? countedTotal + (meCounted ? 0 : 1)
+    : loaded.length + 1;
+  var rank;
+  if (complete || countedTotal === null){
+    rank = fasterLoaded + 1;
+    if (complete) total = loaded.length + 1;
+  } else {
+    var unloaded = Math.max(0, total - loaded.length - 1);
+    var estFaster = fasterLoaded + (loaded.length > 0
+      ? unloaded * fasterLoaded / loaded.length : 0);
+    rank = Math.min(total, Math.round(estFaster) + 1);
+  }
+  return {
+    rank: rank, total: total, exact: complete,
+    fasterLoaded: fasterLoaded,
+    percent: Math.min(100, Math.max(1, Math.ceil(rank / total * 100)))
+  };
+}
 function fastestRankInfo(mode, id){
   if (!state.scores || !id) return null;
-  var sorted = state.scores.filter(function(r){ return r.mode === mode; })
-    .sort(compareFastest);
-  for (var i = 0; i < sorted.length; i++){
-    if (sorted[i].id === id){
-      var rank = i + 1, total = sorted.length;
-      return {
-        rank: rank, total: total,
-        percent: Math.min(100, Math.max(1, Math.ceil(rank / total * 100)))
-      };
-    }
-  }
-  return null;
-}
-function fastestRankSingle(mode, id){
-  var info = fastestRankInfo(mode, id);
-  return info ? info.rank : null;
-}
-/* Any all-clear run in the top 3 records — regardless of whose —
-   qualifies for a message, matching the 全破關 fastest section. */
-function fastestRankAllClear(id){
-  var info = fastestRankInfo("allclear", id);
-  return info ? info.rank : null;
+  var row = null;
+  state.scores.forEach(function(r){ if (r.id === id) row = r; });
+  if (!row) return null;
+  return rankEstimate(mode, row.solveSeconds, row.score, row.createdAt, id, true);
 }
 /* One 「第 N 名／共 M 筆，約前 P%」 line for the finish dialog. */
 function rankLineHtml(mode, info){
@@ -1292,18 +1559,10 @@ function rankLineHtml(mode, info){
    never counted twice. Returns null only if no records are loaded. */
 function provisionalRankInfo(mode, seconds, score, excludeId){
   if (!state.scores) return null;
-  var rows = state.scores.filter(function(r){
-    return r.mode === mode && r.id !== excludeId;
+  var excludedLoaded = !!excludeId && state.scores.some(function(r){
+    return r.id === excludeId;
   });
-  var me = { id: "__just_finished__", solveSeconds: seconds, score: score,
-             createdAt: new Date().toISOString() };
-  rows.push(me);
-  rows.sort(compareFastest);
-  var rank = rows.indexOf(me) + 1, total = rows.length;
-  return {
-    rank: rank, total: total,
-    percent: Math.min(100, Math.max(1, Math.ceil(rank / total * 100)))
-  };
+  return rankEstimate(mode, seconds, score, null, excludeId, excludedLoaded);
 }
 /* Fill the finish dialog's rank box. Always leaves something visible:
    the rank lines when they can be computed, otherwise an explicit
@@ -1342,6 +1601,10 @@ function renderFinishCompletions(count){
   var el = $("finish-completions");
   if (count === null){
     el.textContent = "🏆 計算你完成「" + modeLabel(state.gameMode) + "」的次數中…";
+  } else if (state.boardMeta && !state.boardMeta.complete){
+    /* Older records beyond the loaded set may add more completions. */
+    el.innerHTML = "🏆 這是你至少第 <span class=\"count\">" + count +
+      "</span> 次完成「" + modeLabel(state.gameMode) + "」！";
   } else {
     el.innerHTML = "🏆 這是你第 <span class=\"count\">" + count +
       "</span> 次完成「" + modeLabel(state.gameMode) + "」！";
@@ -1454,28 +1717,25 @@ function offerTop3Message(job){
   if (job.messageDone || job.messageTargets) return;
   if (job.rankReliable === false) return; /* unknown rank: don't guess */
   var targets = [];
-  /* Fall back to the provisional rank if the saved record is not in
-     the reloaded list (reload failed / de-duplicated), so a top-3
-     finish never loses its message chance to a loading hiccup. */
-  var singleRank = fastestRankSingle(job.mode, job.singleId);
-  if (singleRank === null){
-    var provSingle = provisionalRankInfo(job.mode, job.finished.seconds,
+  /* Eligibility is "fewer than 3 loaded records ahead" rather than
+     the estimated rank: with the fastest-50 query loaded, a real
+     top-3 time is essentially always among the loaded records, and
+     if the saved record itself is missing from the loaded set the
+     provisional estimate still covers it — a top-3 finish must not
+     lose its message chance to a loading hiccup. */
+  var singleInfo = fastestRankInfo(job.mode, job.singleId) ||
+    provisionalRankInfo(job.mode, job.finished.seconds,
       job.finished.score, job.singleId);
-    singleRank = provSingle ? provSingle.rank : null;
-  }
-  if (singleRank !== null && singleRank <= 3)
+  if (singleInfo && singleInfo.fasterLoaded <= 2)
     targets.push({ id: job.singleId, label: "「" + modeLabel(job.mode) +
-      "」最快完成第 " + singleRank + " 名" });
+      "」最快完成第 " + (singleInfo.fasterLoaded + 1) + " 名" });
   if (job.allClear && job.allClearDone){
-    var acRank = fastestRankAllClear(job.allClearId);
-    if (acRank === null){
-      var provAc = provisionalRankInfo("allclear", job.allClear.seconds,
+    var acInfo = fastestRankInfo("allclear", job.allClearId) ||
+      provisionalRankInfo("allclear", job.allClear.seconds,
         job.allClear.score, job.allClearId);
-      acRank = provAc ? provAc.rank : null;
-    }
-    if (acRank !== null && acRank <= 3)
+    if (acInfo && acInfo.fasterLoaded <= 2)
       targets.push({ id: job.allClearId, label: "「全破關」最快完成第 " +
-        acRank + " 名" });
+        (acInfo.fasterLoaded + 1) + " 名" });
   }
   if (targets.length === 0) return;
   job.messageTargets = targets;
@@ -1508,7 +1768,6 @@ function sendTop3Message(){
       if (job.messageTargets.some(function(t){ return t.id === r.id; }))
         r.message = message;
     });
-    state.scoresUpdatedAt = Date.now();
     persistScoresCache();
     renderLeaderboard();
     if (state.saveJob !== job) return;
@@ -1614,11 +1873,12 @@ function saveResult(){
     });
   }
   chain.then(function(){
-    /* The saved rows were merged locally above; re-reading the whole
-       collection after every finish is what burned the read quota.
-       Only fetch when no board was loaded at all (no cache), and even
-       then the failure backoff in loadScores still applies. */
-    if (!job.hadScores) return loadScores({ force: true });
+    /* The saved rows were merged locally above — finishing a game
+       costs zero reads. Only fetch when no board was loaded at all
+       (no cache), and even then the freshness/backoff rules in
+       loadScores still apply, so a quota outage is not hammered
+       after every finish. */
+    if (!job.hadScores) return loadScores();
     return null;
   }).then(function(){
     /* Rank/counts are only trustworthy against a full board: one that
@@ -1667,12 +1927,16 @@ function saveResult(){
       if (allClearInfo) rankLines.push(rankLineHtml("allclear", allClearInfo));
     }
     renderFinishRank(rankLines, usedFallback
-      ? "（排行榜更新未完成，以目前收集到的成績計算）" : "");
+      ? "（排行榜更新未完成，以目前收集到的成績計算）"
+      : state.boardMeta && !state.boardMeta.complete
+        ? "（紀錄很多，名次以目前載入的成績估算）" : "");
     var msg = "已儲存到「" + modeLabel(job.mode) + "」排行榜！";
     if (job.allClear && job.allClearDone){
       var runs = countCompletions(job.faceIndex, "allclear");
       msg += " 🏆 全破關成績也已儲存" +
-        (runs ? "，這是你第 " + runs + " 次全破關！" : "！");
+        (runs ? "，這是你" +
+          (state.boardMeta && !state.boardMeta.complete ? "至少" : "") +
+          "第 " + runs + " 次全破關！" : "！");
     }
     $("save-status").textContent = msg;
     /* Ranking is known now: top 3 by fastest time may leave a message. */
@@ -1807,9 +2071,21 @@ function allClearRowHtml(entry, idx){
     '</li>';
 }
 function recentRows(){
+  /* Newest first, up to the pages actually loaded (100 at a time;
+     載入更早的紀錄 fetches one older page per tap). The loaded set
+     also contains fastest/best records, which sort into place. */
+  var limit = state.boardMeta ? state.boardMeta.recentLimit : RECENT_PAGE;
   return (state.scores || []).slice().sort(function(a, b){
     return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
-  }).slice(0, 300);
+  }).slice(0, limit);
+}
+/* Exact stored count for a level from the count query when known,
+   else however many of that level are loaded. */
+function modeTotal(mode){
+  var meta = state.boardMeta;
+  if (meta && meta.modeCounts && typeof meta.modeCounts[mode] === "number")
+    return meta.modeCounts[mode];
+  return (state.scores || []).filter(function(r){ return r.mode === mode; }).length;
 }
 function rowHtml(row, idx){
   var mine = row.id && row.id === state.savedId;
@@ -1850,10 +2126,17 @@ function renderLeaderboard(){
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
     ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名；完成當下擠進前三筆可以留下留言（最多 50 字），留言之後一直保留，就算被擠到第 4～10 名也還看得到；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言，留言同樣保留到前 10 名"
-    : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡全部看得到（最多顯示 300 筆）";
+    : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡都看得到（先顯示最新 100 筆，可按下方按鈕載入更早的紀錄）";
+  var refreshBtn = $("refresh-btn");
+  refreshBtn.disabled = state.scoresLoading;
+  refreshBtn.textContent = state.scoresLoading ? "更新中…" : "↻ 更新排行榜";
+  var totalRecords = state.boardMeta &&
+    typeof state.boardMeta.totalCount === "number"
+    ? state.boardMeta.totalCount
+    : state.scores ? state.scores.length : 0;
   $("board-total").textContent =
-    state.scores && state.scores.length > 0
-      ? "共 " + state.scores.length + " 筆紀錄" +
+    totalRecords > 0
+      ? "共 " + totalRecords + " 筆紀錄" +
         (state.scoresLoading ? " · 更新中…"
           : state.scoresUpdatedAt
             ? " · 更新於 " + formatClock(state.scoresUpdatedAt) : "")
@@ -1863,7 +2146,7 @@ function renderLeaderboard(){
   var banner = "";
   if (state.scoresError && state.scores){
     var retryAt = state.nextFetchAllowedAt > Date.now()
-      ? "，約 " + formatClock(state.nextFetchAllowedAt) + " 後自動再試" : "";
+      ? "，約 " + formatClock(state.nextFetchAllowedAt) + " 後再試" : "";
     banner = '<div class="board-banner" role="status">' +
       '<span class="banner-text">⏳ 排行榜暫時忙碌，顯示上次資料' +
       (state.scoresUpdatedAt
@@ -1878,13 +2161,13 @@ function renderLeaderboard(){
   }
   if (state.scoresError && !state.scores){
     var retryAt2 = state.nextFetchAllowedAt > Date.now()
-      ? "約 " + formatClock(state.nextFetchAllowedAt) + " 後會自動再試，" : "";
+      ? "約 " + formatClock(state.nextFetchAllowedAt) + " 後再試，" : "";
     body.innerHTML =
       '<div class="empty-box"><p style="font-weight:700;margin:0">⏳ 排行榜暫時忙碌</p>' +
       '<p style="margin:.5rem 0 0">' + retryAt2 +
       '遊戲照常可以玩，成績照常儲存，稍後回來就看得到大家的成績。</p>' +
       '<button type="button" class="refresh-btn" id="board-retry" style="margin-top:.75rem">再試一次</button></div>';
-    $("board-retry").addEventListener("click", function(){ loadScores({ force: true }); });
+    $("board-retry").addEventListener("click", manualRefresh);
     return;
   }
   if (state.tab === "recent"){
@@ -1893,9 +2176,18 @@ function renderLeaderboard(){
       body.innerHTML = '<p class="empty-box">還沒有成績紀錄，來玩第一局吧！</p>';
       return;
     }
+    var meta = state.boardMeta;
+    var loadMore = meta && meta.recentHasMore && meta.recentLimit < 500
+      ? '<div class="load-more-row"><button type="button" class="refresh-btn" ' +
+        'id="load-more-btn"' + (state.recentLoading ? " disabled" : "") + '>' +
+        (state.recentLoading ? "載入中…" : "載入更早的紀錄") + "</button></div>"
+      : "";
     body.innerHTML = banner + '<ol class="rows">' +
-      recent.map(function(row, idx){ return rowHtml(row, idx); }).join("") + "</ol>";
+      recent.map(function(row, idx){ return rowHtml(row, idx); }).join("") +
+      "</ol>" + loadMore;
     bindBoardRetry();
+    var moreBtn = $("load-more-btn");
+    if (moreBtn) moreBtn.addEventListener("click", loadMoreRecent);
     return;
   }
   /* Best / fastest: one section per level, in original/center/split/
@@ -1903,7 +2195,7 @@ function renderLeaderboard(){
      for continuous runs through all four levels. */
   var sections = MODES.map(function(mode){
     var rows = modeRows(mode);
-    var count = state.scores.filter(function(r){ return r.mode === mode; }).length;
+    var count = modeTotal(mode);
     var inner = rows.length === 0
       ? '<p class="empty-box">「' + esc(modeLabel(mode)) +
         '」還沒有成績紀錄，來玩第一局吧！</p>'
@@ -1928,7 +2220,7 @@ function renderLeaderboard(){
     '<section class="mode-section all-clear">' +
     '<h3 class="serif"><span>🏆「全破關」</span>' +
     '<span class="mode-count">' + Object.keys(clearedPeople).length +
-    ' 人全破關 · 共 ' + clearedRuns.length + ' 筆紀錄</span></h3>' +
+    ' 人全破關 · 共 ' + modeTotal("allclear") + ' 筆紀錄</span></h3>' +
     '<p class="all-clear-note">從原始開始連續闖完原始→集中→分開→重力才算全破關' +
     '（換關可休息，休息不計時），依' +
     (state.tab === "fastest"
@@ -1940,23 +2232,25 @@ function renderLeaderboard(){
 }
 function bindBoardRetry(){
   var btn = $("board-retry");
-  if (btn) btn.addEventListener("click", function(){ loadScores({ force: true }); });
+  if (btn) btn.addEventListener("click", manualRefresh);
 }
 function loadScores(opts){
   opts = opts || {};
-  /* One in-flight load shared by every caller (open, auto-refresh,
-     manual refresh, finish dialog) — never parallel full reads. */
+  /* One in-flight load shared by every caller — never parallel reads. */
   if (state.scoresLoadPromise) return state.scoresLoadPromise;
+  /* A hidden page never refreshes. */
+  if (document.hidden && !opts.manual) return Promise.resolve(state.scores);
   var now = Date.now();
-  /* Failure backoff applies to everyone, manual clicks included:
-     when the read quota is exhausted, retrying only fails again.
-     The banner already says when the next automatic try happens. */
-  if (now < state.nextFetchAllowedAt){
+  /* Failure backoff (e.g. quota exhausted): automatic triggers wait
+     it out; a manual tap may retry once a minute at most. */
+  if (now < state.nextFetchAllowedAt &&
+      !(opts.manual && now - state.lastFetchStartedAt >= MANUAL_COOLDOWN_MS)){
     renderLeaderboard();
     return Promise.resolve(state.scores);
   }
-  /* Same session, board already fresh (or just merged after a save):
-     don't re-read the whole collection. Manual refresh forces it. */
+  /* Cache younger than 15 minutes is shown as-is: opening the game
+     or scrolling to the board costs zero reads. Only a manual tap
+     (opts.force, itself throttled in manualRefresh) overrides. */
   if (!opts.force && state.scores && state.lastFetchSucceededAt &&
       now - state.lastFetchSucceededAt < SCORES_FRESH_MS){
     return Promise.resolve(state.scores);
@@ -1964,8 +2258,17 @@ function loadScores(opts){
   state.lastFetchStartedAt = now;
   state.scoresLoading = true;
   renderLeaderboard();
-  var promise = fetchScores().then(function(rows){
-    state.scores = rows;
+  var promise = fetchBoard().then(function(board){
+    /* Keep any locally merged rows the bounded fetch did not return
+       (e.g. a score saved seconds ago from this device). */
+    var fetchedIds = {};
+    board.rows.forEach(function(r){ if (r.id) fetchedIds[r.id] = true; });
+    var localOnly = (state.scores || []).filter(function(r){
+      return r.id && !fetchedIds[r.id] &&
+        (r.id === state.savedId || r.id === state.savedAllClearId);
+    });
+    state.scores = unionRows([board.rows, localOnly]);
+    state.boardMeta = board.meta;
     state.scoresError = false;
     state.scoresErrorKind = null;
     state.nextFetchAllowedAt = 0;
@@ -1973,11 +2276,12 @@ function loadScores(opts){
     state.scoresUpdatedAt = state.lastFetchSucceededAt;
     persistScoresCache();
     renderLeaderboard();
-    /* Seed Pan's first score once if it is not in Firestore yet;
-       merge it locally instead of re-reading everything. */
-    if (!state.seedChecked){
+    /* Seed Pan's first score once if it is not in Firestore yet —
+       only judged on a complete board, and merged locally instead
+       of re-reading anything. */
+    if (!state.seedChecked && board.meta.complete){
       state.seedChecked = true;
-      var hasSeed = rows.some(function(r){
+      var hasSeed = board.rows.some(function(r){
         return r.faceIndex === SEED.faceIndex && r.score === SEED.score &&
                r.solveSeconds === SEED.solveSeconds && r.mode === "original";
       });
@@ -1990,7 +2294,7 @@ function loadScores(opts){
   }).catch(function(err){
     /* Keep whatever board we have (cache) on screen; only flag the
        error so the banner / busy notice shows, and back off instead
-       of retrying on every auto-refresh tick. */
+       of retrying on every trigger. */
     state.scoresError = true;
     state.scoresErrorKind = err && err.status === 429 ? "quota" : "error";
     state.nextFetchAllowedAt = Date.now() +
@@ -2004,6 +2308,46 @@ function loadScores(opts){
   });
   state.scoresLoadPromise = promise;
   return promise;
+}
+/* 更新排行榜 / 再試一次: a deliberate tap may force a refresh, but
+   at most once a minute, so tapping repeatedly cannot burn quota. */
+function manualRefresh(){
+  if (state.scoresLoading) return;
+  var now = Date.now();
+  if (state.scores && state.lastFetchStartedAt &&
+      now - state.lastFetchStartedAt < MANUAL_COOLDOWN_MS){
+    var btn = $("refresh-btn");
+    btn.textContent = "剛更新過了";
+    setTimeout(renderLeaderboard, 1500);
+    return;
+  }
+  loadScores({ force: true, manual: true });
+}
+/* 最近紀錄: one older page (100 records) per tap, only on demand. */
+function loadMoreRecent(){
+  var meta = state.boardMeta;
+  if (!meta || !meta.recentHasMore || !meta.recentCursor ||
+      state.recentLoading || document.hidden) return;
+  if (Date.now() < state.nextFetchAllowedAt){ renderLeaderboard(); return; }
+  state.recentLoading = true;
+  renderLeaderboard();
+  fetchRecent(RECENT_PAGE, meta.recentCursor).then(function(older){
+    state.scores = unionRows([state.scores || [], older.rows]);
+    meta.recentCursor = older.lastCreatedAt || meta.recentCursor;
+    meta.recentHasMore = older.rawCount >= RECENT_PAGE;
+    meta.recentLimit += RECENT_PAGE;
+    state.scoresError = false;
+    state.scoresErrorKind = null;
+    persistScoresCache();
+  }).catch(function(err){
+    state.scoresError = true;
+    state.scoresErrorKind = err && err.status === 429 ? "quota" : "error";
+    state.nextFetchAllowedAt = Date.now() +
+      (state.scoresErrorKind === "quota" ? QUOTA_BACKOFF_MS : ERROR_BACKOFF_MS);
+  }).then(function(){
+    state.recentLoading = false;
+    renderLeaderboard();
+  });
 }
 
 /* ---------- wiring ---------- */
@@ -2099,7 +2443,7 @@ $("view-board-btn").addEventListener("click", function(){
   loadScores();
   $("leaderboard").scrollIntoView({ behavior: "smooth", block: "start" });
 });
-$("refresh-btn").addEventListener("click", function(){ loadScores({ force: true }); });
+$("refresh-btn").addEventListener("click", manualRefresh);
 document.querySelectorAll(".tabs button").forEach(function(btn){
   btn.addEventListener("click", function(){
     state.tab = btn.getAttribute("data-tab");
@@ -2107,12 +2451,25 @@ document.querySelectorAll(".tabs button").forEach(function(btn){
   });
 });
 
-/* Keep the shared board fresh while the page is open, gently:
-   loadScores itself enforces the once-a-minute freshness window and
-   the failure backoff, so this tick rarely costs a read. */
-setInterval(function(){
-  if (!document.hidden) loadScores();
-}, 60000);
+/* No auto-refresh timer — that is what burned the read quota when
+   phones were left open. The board refreshes only when it is
+   actually on screen and the cache is over 15 minutes old
+   (loadScores enforces freshness, backoff, and hidden-page rules),
+   or when someone taps 更新排行榜. Leaving the page open all day
+   costs zero reads. */
+function boardOnScreen(){
+  var rect = $("leaderboard").getBoundingClientRect();
+  return rect.bottom > 0 && rect.top < window.innerHeight;
+}
+if (typeof IntersectionObserver !== "undefined"){
+  new IntersectionObserver(function(entries){
+    if (entries.some(function(e){ return e.isIntersecting; }) &&
+        !document.hidden) loadScores();
+  }).observe($("leaderboard"));
+}
+document.addEventListener("visibilitychange", function(){
+  if (!document.hidden && boardOnScreen()) loadScores();
+});
 
 renderPicker();
 renderLeaderboard();
