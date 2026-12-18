@@ -155,6 +155,10 @@
   .dialog .summary strong{color:var(--text)}
   .dialog .final-score{font-size:3rem;font-weight:900;color:var(--accent);margin:.75rem 0 0;line-height:1.1}
   .dialog .final-score .unit{font-size:1.25rem;margin-left:.25rem}
+  .dialog .completions{display:inline-block;margin:1rem auto 0;padding:.625rem 1.125rem;
+    border-radius:999px;background:var(--felt);color:var(--cream);
+    font-size:1.0625rem;font-weight:900}
+  .dialog .completions .count{color:var(--gold);font-variant-numeric:tabular-nums}
   .dialog .save-status{font-weight:700;margin:.75rem 0 0}
   .dialog .save-error{color:var(--accent);font-weight:500;font-size:.875rem;text-align:left;margin:.5rem 0 0}
   .dialog .actions{display:flex;gap:.5rem;margin-top:1.25rem}
@@ -244,6 +248,7 @@
     <h2 class="serif">🎉 全部消完了！</h2>
     <p id="finish-summary" class="summary"></p>
     <p class="final-score serif"><span id="finish-score">0</span><span class="unit">分</span></p>
+    <p id="finish-completions" class="completions" role="status"></p>
     <p id="save-status" class="save-status" role="status"></p>
     <p id="save-error" class="save-error hidden" role="alert"></p>
     <button id="retry-save-btn" type="button" class="btn-primary btn-wide hidden">再儲存一次</button>
@@ -730,6 +735,19 @@ function useShuffle(){
 function inProgress(){ return state.left < ROWS * COLS && !state.gameOver; }
 
 /* ---------- finish + save to Firestore ---------- */
+function countCompletions(faceIndex){
+  if (!state.scores) return null;
+  return state.scores.filter(function(r){ return r.faceIndex === faceIndex; }).length;
+}
+function renderFinishCompletions(count){
+  var el = $("finish-completions");
+  if (count === null){
+    el.textContent = "🏆 計算你完成這個關卡的次數中…";
+  } else {
+    el.innerHTML = "🏆 這是你第 <span class=\"count\">" + count +
+      "</span> 次完成這個關卡！";
+  }
+}
 function showFinish(){
   var f = state.finished;
   $("finish-avatar").src = FACES[state.playerFace];
@@ -739,6 +757,10 @@ function showFinish(){
     f.moves + " · 提示 " + f.hints + " 次" +
     (f.shuffles > 0 ? " · 洗牌 " + f.shuffles + " 次" : "");
   $("finish-score").textContent = f.score.toLocaleString();
+  /* Prior completions for this face + this game; corrected from the
+     freshly loaded leaderboard once the score is saved. */
+  var prior = countCompletions(state.playerFace);
+  renderFinishCompletions(prior === null ? null : prior + 1);
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
   $("save-status").textContent = "儲存成績中…";
@@ -761,6 +783,8 @@ function saveResult(){
     state.saving = false;
     state.savedId = row.id;
     return loadScores().then(function(){
+      var completions = countCompletions(state.playerFace);
+      if (completions !== null) renderFinishCompletions(Math.max(1, completions));
       var rank = null;
       if (state.scores){
         var sorted = state.scores.slice().sort(function(a, b){ return b.score - a.score; });
@@ -773,6 +797,8 @@ function saveResult(){
     });
   }).catch(function(err){
     state.saving = false;
+    if (countCompletions(state.playerFace) === null)
+      $("finish-completions").textContent = "🏆 你完成了這個關卡！";
     $("save-status").textContent = "";
     var e = $("save-error");
     e.textContent = "儲存失敗（" + err.message + "），請檢查網路後再試一次。";
