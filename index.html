@@ -222,7 +222,7 @@
       <button type="button" role="tab" data-tab="fastest" aria-selected="false">最快完成</button>
       <button type="button" role="tab" data-tab="recent" aria-selected="false">最近紀錄</button>
     </div>
-    <p id="board-sub" class="board-sub">每張臉的最高分都會一直保留在這裡，大家的成績都看得到</p>
+    <p id="board-sub" class="board-sub">每張臉的最高分都會一直保留在這裡，也看得到每個人已經完成了幾次</p>
     <div class="refresh-row">
       <button id="refresh-btn" type="button" class="refresh-btn">↻ 更新排行榜</button>
     </div>
@@ -299,31 +299,50 @@ function fieldValue(f){
   if (f.timestampValue !== undefined) return f.timestampValue;
   return null;
 }
+function numField(f, name){
+  /* The score collection is publicly writable, so never trust a field's
+     type: anything that is not a finite number becomes null (and the
+     row is dropped by the filter in fetchScores). This keeps stored
+     strings out of the leaderboard's innerHTML. */
+  var v = fieldValue(f[name]);
+  return typeof v === "number" && isFinite(v) ? Math.round(v) : null;
+}
 function docToRow(doc){
   var f = doc.fields || {};
   return {
     id: (doc.name || "").split("/").pop(),
-    faceIndex: fieldValue(f.faceIndex),
-    score: fieldValue(f.score),
-    solveSeconds: fieldValue(f.solveSeconds),
-    moves: fieldValue(f.moves),
-    hints: fieldValue(f.hints) || 0,
-    shuffles: fieldValue(f.shuffles) || 0,
+    faceIndex: numField(f, "faceIndex"),
+    score: numField(f, "score"),
+    solveSeconds: numField(f, "solveSeconds"),
+    moves: numField(f, "moves"),
+    hints: numField(f, "hints") || 0,
+    shuffles: numField(f, "shuffles") || 0,
     createdAt: fieldValue(f.createdAt) || doc.createTime || null
   };
 }
 function fetchScores(){
-  return fetch(SCORES_URL + "?pageSize=300&key=" + FIREBASE.apiKey)
-    .then(function(res){
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res.json();
-    })
-    .then(function(data){
-      return (data.documents || []).map(docToRow).filter(function(r){
-        return typeof r.faceIndex === "number" && r.faceIndex >= 0 && r.faceIndex < FACES.length &&
-               typeof r.score === "number" && typeof r.solveSeconds === "number";
+  /* Page through every record (300 at a time) so each face's completion
+     count is exact and the recent tab really shows the latest 300. */
+  var all = [];
+  function fetchPage(pageToken){
+    var url = SCORES_URL + "?pageSize=300&key=" + FIREBASE.apiKey +
+      (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : "");
+    return fetch(url)
+      .then(function(res){
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function(data){
+        all = all.concat((data.documents || []).map(docToRow).filter(function(r){
+          return typeof r.faceIndex === "number" && r.faceIndex >= 0 && r.faceIndex < FACES.length &&
+                 typeof r.score === "number" && typeof r.solveSeconds === "number" &&
+                 typeof r.moves === "number";
+        }));
+        if (data.nextPageToken && all.length < 3000) return fetchPage(data.nextPageToken);
+        return all;
       });
-    });
+  }
+  return fetchPage(null);
 }
 function postScore(rec){
   var fields = {};
@@ -766,12 +785,15 @@ function saveResult(){
 function boardRows(){
   var rows = state.scores || [];
   if (state.tab === "best"){
-    var bestByFace = {};
+    var bestByFace = {}, completionsByFace = {};
     rows.forEach(function(r){
+      completionsByFace[r.faceIndex] = (completionsByFace[r.faceIndex] || 0) + 1;
       if (!bestByFace[r.faceIndex] || r.score > bestByFace[r.faceIndex].score)
         bestByFace[r.faceIndex] = r;
     });
-    return Object.keys(bestByFace).map(function(k){ return bestByFace[k]; })
+    return Object.keys(bestByFace).map(function(k){
+        return Object.assign({}, bestByFace[k], { completions: completionsByFace[k] });
+      })
       .sort(function(a, b){ return b.score - a.score || a.solveSeconds - b.solveSeconds; });
   }
   if (state.tab === "fastest"){
@@ -781,7 +803,7 @@ function boardRows(){
   }
   return rows.slice().sort(function(a, b){
     return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
-  }).slice(0, 30);
+  }).slice(0, 300);
 }
 function renderLeaderboard(){
   var body = $("board-body");
@@ -789,8 +811,9 @@ function renderLeaderboard(){
     btn.setAttribute("aria-selected", btn.getAttribute("data-tab") === state.tab ? "true" : "false");
   });
   $("board-sub").textContent = state.tab === "best"
-    ? "每張臉的最高分都會一直保留在這裡，大家的成績都看得到"
-    : state.tab === "fastest" ? "用時最短的紀錄排在最前面" : "最新完成的紀錄排在最前面";
+    ? "每張臉的最高分都會一直保留在這裡，也看得到每個人已經完成了幾次"
+    : state.tab === "fastest" ? "用時最短的紀錄排在最前面"
+    : "最新完成的紀錄排在最前面（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
 
@@ -825,7 +848,10 @@ function renderLeaderboard(){
         '<div class="meta">' +
           '<p class="name">' + esc(faceLabel(row.faceIndex)) +
             (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
-          '<p class="detail">用時 ' + formatTime(row.solveSeconds) + ' · 步數 ' + row.moves +
+          '<p class="detail">' +
+            (state.tab === "best" && row.completions
+              ? '已完成 ' + row.completions + ' 次 · ' : "") +
+            '用時 ' + formatTime(row.solveSeconds) + ' · 步數 ' + row.moves +
             ' · 提示 ' + row.hints + ' 次' +
             (row.shuffles > 0 ? ' · 洗牌 ' + row.shuffles + ' 次' : "") +
             (row.createdAt ? ' · ' + esc(formatDate(row.createdAt)) : "") + '</p>' +
