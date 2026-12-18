@@ -162,6 +162,10 @@
   .row .score .num{font-size:1.25rem;font-weight:900;font-variant-numeric:tabular-nums;margin:0}
   .row .score .unit{font-size:.75rem;color:var(--dim);margin:0}
   .row.mine .score .unit{color:#7a6a55}
+  .row .meta .message{margin:.375rem 0 0;padding:.375rem .625rem;border-radius:.75rem;
+    background:var(--bg);color:var(--text);font-size:.875rem;line-height:1.4;
+    word-break:break-word;white-space:pre-wrap}
+  .row.mine .meta .message{background:#fff;color:#2b2118}
 
   details.howto{margin-top:2rem;border:1px solid var(--border);background:var(--surface);
     border-radius:1rem;padding:.75rem 1rem;font-size:.875rem;line-height:1.5rem}
@@ -173,7 +177,7 @@
     background:rgba(0,0,0,.55);padding:1rem;
     padding-bottom:max(1rem,env(safe-area-inset-bottom,0px),var(--bottom-padding,0px))}
   @media(min-width:640px){.overlay{align-items:center}}
-  .dialog{width:100%;max-width:28rem;border-radius:1.5rem;background:var(--surface);
+  .dialog{width:100%;max-width:28rem;max-height:100%;overflow-y:auto;border-radius:1.5rem;background:var(--surface);
     padding:1.5rem;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35)}
   .dialog img.avatar{width:5rem;height:5rem;border-radius:999px;border:4px solid var(--gold);object-fit:cover}
   .dialog h2{font-size:1.875rem;font-weight:900;margin:.75rem 0 0}
@@ -196,6 +200,18 @@
   .btn-primary{border:0;background:var(--accent);color:var(--on-accent)}
   .btn-outline{border:2px solid var(--gold);background:transparent}
   .btn-wide{width:100%;border-radius:1rem;padding:.75rem 1rem;font-size:1.125rem;font-weight:700;margin-top:1rem}
+  .dialog .message-box{margin-top:1rem;padding:1rem;border-radius:1rem;
+    border:2px solid var(--gold);background:var(--cream);color:#2b2118;text-align:left}
+  .dialog .message-box .message-title{font-weight:900;margin:0;line-height:1.5}
+  .dialog .message-box .message-hint{font-size:.875rem;color:#7a6a55;margin:.25rem 0 0;line-height:1.5}
+  .dialog .message-box textarea{width:100%;margin-top:.625rem;padding:.625rem .75rem;
+    border:1px solid var(--border);border-radius:.75rem;background:#fff;color:#2b2118;
+    font:inherit;font-size:1rem;line-height:1.5;resize:vertical;min-height:3.5rem}
+  .dialog .message-box .message-foot{display:flex;align-items:center;gap:.5rem;margin-top:.5rem}
+  .dialog .message-box .char-count{flex:1;color:#7a6a55;font-size:.875rem;
+    font-variant-numeric:tabular-nums}
+  .dialog .message-box .message-foot button{border-radius:.75rem;padding:.5rem 1rem;font-weight:700}
+  .dialog .message-status{font-weight:700;margin:.75rem 0 0}
 </style>
 </head>
 <body>
@@ -299,6 +315,10 @@
     中途換臉、離開，或從非原始關卡開始，就不算全破關挑戰。
     全破關成績以四關總分／總用時排名，每一列都看得到各關明細，
     單關成績也會照常存進各自關卡的排行榜。</p>
+    <p>前三名留言：完成任一關卡或全破關後，如果這次成績以完成時間計算
+    擠進該關卡（或全破關）「最快完成」的前三名，完成視窗會出現留言框，
+    可以留一句最多 50 字的話，也可以略過。留言會顯示在「最快完成」
+    各區前三名的旁邊，「最近紀錄」裡每一筆留言也都看得到。</p>
   </details>
 </main>
 
@@ -312,6 +332,17 @@
     <p id="finish-completions" class="completions" role="status"></p>
     <p id="next-level" class="next-level" role="status"></p>
     <p id="save-status" class="save-status" role="status"></p>
+    <div id="message-box" class="message-box hidden">
+      <p id="message-title" class="message-title"></p>
+      <p class="message-hint">留言會顯示在「最快完成」的前三名旁邊，大家在「最近紀錄」也看得到。不想留言可以直接按下面的按鈕略過。</p>
+      <textarea id="message-input" rows="2" placeholder="寫一句話給家人吧（最多 50 字）" aria-label="破關留言，最多 50 字"></textarea>
+      <div class="message-foot">
+        <span id="message-count" class="char-count">0 / 50</span>
+        <button id="message-skip-btn" type="button" class="btn-outline">略過</button>
+        <button id="message-send-btn" type="button" class="btn-primary" disabled>送出留言</button>
+      </div>
+    </div>
+    <p id="message-status" class="message-status hidden" role="status"></p>
     <p id="save-error" class="save-error hidden" role="alert"></p>
     <button id="retry-save-btn" type="button" class="btn-primary btn-wide hidden">再儲存一次</button>
     <button id="next-btn" type="button" class="btn-primary btn-wide"></button>
@@ -406,6 +437,16 @@ function numField(f, name){
   var v = fieldValue(f[name]);
   return typeof v === "number" && isFinite(v) ? Math.round(v) : null;
 }
+/* Top-3 finishers (by fastest time) may leave a message of at most
+   50 characters on their record. Stored as the `message` string field;
+   old records simply have no message. The collection is publicly
+   writable, so on read keep only strings and cap the length; display
+   always goes through esc(). */
+var MESSAGE_MAX = 50;
+function cleanMessage(v){
+  if (typeof v !== "string") return "";
+  return Array.from(v.trim()).slice(0, MESSAGE_MAX).join("");
+}
 function docToRow(doc){
   var f = doc.fields || {};
   return {
@@ -428,6 +469,7 @@ function docToRow(doc){
         seconds: numField(f, mode + "Seconds")
       };
     }),
+    message: cleanMessage(fieldValue(f.message)),
     createdAt: fieldValue(f.createdAt) || doc.createTime || null
   };
 }
@@ -553,6 +595,39 @@ function postScoreWithRetry(rec, documentId, attempt){
     var delay = Math.min(8000, 1000 * Math.pow(2, attempt - 1));
     return new Promise(function(resolve){ setTimeout(resolve, delay); })
       .then(function(){ return postScoreWithRetry(rec, documentId, attempt + 1); });
+  });
+}
+
+/* Attach a top-3 message to an already-saved record. PATCH with an
+   updateMask touching only `message`, so the score fields can never
+   be clobbered; re-sending the same text is harmless, so the same
+   quiet retry policy as score saving applies. */
+function patchMessage(documentId, message){
+  var url = SCORES_URL + "/" + encodeURIComponent(documentId) +
+    "?updateMask.fieldPaths=message&key=" + FIREBASE.apiKey;
+  var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, 10000) : null;
+  return fetch(url, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: { message: { stringValue: message } } }),
+    signal: controller ? controller.signal : undefined
+  }).then(function(res){
+    if (timer) clearTimeout(timer);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json().catch(function(){ return null; });
+  }).catch(function(err){
+    if (timer) clearTimeout(timer);
+    throw err;
+  });
+}
+function patchMessageWithRetry(documentId, message, attempt){
+  attempt = attempt || 1;
+  return patchMessage(documentId, message).catch(function(err){
+    if (attempt >= SAVE_ATTEMPTS) throw err;
+    var delay = Math.min(8000, 1000 * Math.pow(2, attempt - 1));
+    return new Promise(function(resolve){ setTimeout(resolve, delay); })
+      .then(function(){ return patchMessageWithRetry(documentId, message, attempt + 1); });
   });
 }
 
@@ -1040,6 +1115,41 @@ function useShuffle(){
 function inProgress(){ return state.left < ROWS * COLS && !state.gameOver; }
 
 /* ---------- finish + save to Firestore ---------- */
+/* 「最快完成」 ordering: shortest time first, then higher score, then
+   earlier record first. The top-3 message eligibility below uses
+   exactly this ordering, so who may leave a message always matches
+   who is shown in the fastest top 3. */
+function compareFastest(a, b){
+  return a.solveSeconds - b.solveSeconds || b.score - a.score ||
+    String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+}
+/* Fastest rank (1-based) of one saved single-level record within its
+   level, or null if it is not in the loaded records. */
+function fastestRankSingle(mode, id){
+  if (!state.scores || !id) return null;
+  var sorted = state.scores.filter(function(r){ return r.mode === mode; })
+    .sort(compareFastest);
+  for (var i = 0; i < sorted.length; i++)
+    if (sorted[i].id === id) return i + 1;
+  return null;
+}
+/* Fastest rank of one saved all-clear run, matching the 全破關 section
+   of 「最快完成」: each face shows only its quickest run, so a run that
+   is not its face's quickest is not on that board and cannot qualify. */
+function fastestRankAllClear(id){
+  if (!state.scores || !id) return null;
+  var bestByFace = {};
+  state.scores.filter(function(r){ return r.mode === "allclear"; })
+    .forEach(function(r){
+      var cur = bestByFace[r.faceIndex];
+      if (!cur || compareFastest(r, cur) < 0) bestByFace[r.faceIndex] = r;
+    });
+  var sorted = Object.keys(bestByFace).map(function(k){ return bestByFace[k]; })
+    .sort(compareFastest);
+  for (var i = 0; i < sorted.length; i++)
+    if (sorted[i].id === id) return i + 1;
+  return null;
+}
 function countCompletions(faceIndex, mode){
   if (!state.scores) return null;
   return state.scores.filter(function(r){
@@ -1110,6 +1220,14 @@ function showFinish(){
   }
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
+  /* The message box only appears after saving, once the fastest
+     ranking is known and this result turns out to be top 3. */
+  $("message-box").classList.add("hidden");
+  $("message-status").classList.add("hidden");
+  $("message-input").value = "";
+  $("message-input").disabled = false;
+  $("message-skip-btn").disabled = false;
+  updateMessageCount();
   setSaveButtonsDisabled(false);
   $("save-status").textContent = "儲存中…";
   $("finish-overlay").classList.remove("hidden");
@@ -1117,6 +1235,83 @@ function showFinish(){
 function setSaveButtonsDisabled(disabled){
   ["retry-save-btn", "next-btn", "again-btn", "view-board-btn"].forEach(function(id){
     $(id).disabled = disabled;
+  });
+}
+/* ---------- top-3 message ---------- */
+function updateMessageCount(){
+  var input = $("message-input");
+  var chars = Array.from(input.value);
+  if (chars.length > MESSAGE_MAX){
+    input.value = chars.slice(0, MESSAGE_MAX).join("");
+    chars = Array.from(input.value);
+  }
+  $("message-count").textContent = chars.length + " / " + MESSAGE_MAX;
+  $("message-send-btn").disabled = input.value.trim().length === 0;
+}
+/* After a result is saved, if it ranks top 3 by fastest time in its
+   level and/or as an all-clear run, offer one message box. A single
+   message is attached to every qualifying record from this finish
+   (the level record and, when applicable, the all-clear record), so
+   it shows in each fastest top 3 it earned and in 最近紀錄. */
+function offerTop3Message(job){
+  if (job.messageDone || job.messageTargets) return;
+  var targets = [];
+  var singleRank = fastestRankSingle(job.mode, job.singleId);
+  if (singleRank !== null && singleRank <= 3)
+    targets.push({ id: job.singleId, label: "「" + modeLabel(job.mode) +
+      "」最快完成第 " + singleRank + " 名" });
+  if (job.allClear && job.allClearDone){
+    var acRank = fastestRankAllClear(job.allClearId);
+    if (acRank !== null && acRank <= 3)
+      targets.push({ id: job.allClearId, label: "「全破關」最快完成第 " +
+        acRank + " 名" });
+  }
+  if (targets.length === 0) return;
+  job.messageTargets = targets;
+  $("message-title").textContent = "🎉 擠進前三名了！" +
+    targets.map(function(t){ return t.label; }).join("、") +
+    " — 留一句話吧";
+  $("message-box").classList.remove("hidden");
+  updateMessageCount();
+}
+function sendTop3Message(){
+  var job = state.saveJob;
+  if (!job || !job.messageTargets || job.messageDone || job.messageSaving) return;
+  var message = cleanMessage($("message-input").value);
+  if (!message) return;
+  job.messageSaving = true;
+  setSaveButtonsDisabled(true);
+  $("message-send-btn").disabled = true;
+  $("message-skip-btn").disabled = true;
+  $("message-input").disabled = true;
+  var status = $("message-status");
+  status.textContent = "留言儲存中…";
+  status.classList.remove("hidden");
+  Promise.all(job.messageTargets.map(function(t){
+    return patchMessageWithRetry(t.id, message);
+  })).then(function(){
+    job.messageSaving = false;
+    job.messageDone = true;
+    /* Reflect the message locally so the board shows it right away,
+       then reload to pick up the stored copy. */
+    if (state.scores) state.scores.forEach(function(r){
+      if (job.messageTargets.some(function(t){ return t.id === r.id; }))
+        r.message = message;
+    });
+    renderLeaderboard();
+    if (state.saveJob !== job) return;
+    setSaveButtonsDisabled(false);
+    $("message-box").classList.add("hidden");
+    status.textContent = "💬 留言已儲存！在「最快完成」前三名和「最近紀錄」都看得到";
+    loadScores();
+  }).catch(function(){
+    job.messageSaving = false;
+    if (state.saveJob !== job) return;
+    setSaveButtonsDisabled(false);
+    $("message-skip-btn").disabled = false;
+    $("message-input").disabled = false;
+    updateMessageCount();
+    status.textContent = "留言儲存失敗，請檢查網路後再按一次「送出留言」";
   });
 }
 function saveResult(){
@@ -1225,6 +1420,8 @@ function saveResult(){
         (runs ? "，這是你第 " + runs + " 次全破關！" : "！");
     }
     $("save-status").textContent = msg;
+    /* Ranking is known now: top 3 by fastest time may leave a message. */
+    offerTop3Message(job);
   }).catch(function(err){
     job.saving = false;
     if (state.saveJob !== job) return;
@@ -1267,7 +1464,7 @@ function modeRows(mode){
       .sort(function(a, b){ return b.score - a.score || a.solveSeconds - b.solveSeconds; });
   }
   return rows.slice()
-    .sort(function(a, b){ return a.solveSeconds - b.solveSeconds || b.score - a.score; })
+    .sort(compareFastest)
     .slice(0, 20);
 }
 /* 全破關: only continuous all-clear runs (mode=allclear records) —
@@ -1295,9 +1492,13 @@ function allClearRows(){
     })
     .sort(function(a, b){
       return state.tab === "fastest"
-        ? a.solveSeconds - b.solveSeconds || b.score - a.score
+        ? compareFastest(a, b)
         : b.score - a.score || a.solveSeconds - b.solveSeconds;
     });
+}
+function messageHtml(row, show){
+  return show && row.message
+    ? '<p class="message">💬 ' + esc(row.message) + '</p>' : "";
 }
 function allClearRowHtml(entry, idx){
   var mine = !!entry.id && entry.id === state.savedAllClearId;
@@ -1329,6 +1530,7 @@ function allClearRowHtml(entry, idx){
             : ' · 總用時 ' + formatTime(entry.solveSeconds)) +
           (entry.createdAt ? ' · ' + esc(formatDate(entry.createdAt)) : "") +
           '</p>' +
+        messageHtml(entry, state.tab === "fastest" && idx < 3) +
       '</div>' +
       '<div class="score">' + scoreHtml + '</div>' +
     '</li>';
@@ -1359,6 +1561,8 @@ function rowHtml(row, idx){
           ' · 提示 ' + row.hints + ' 次' +
           (row.shuffles > 0 ? ' · 洗牌 ' + row.shuffles + ' 次' : "") +
           (row.createdAt ? ' · ' + esc(formatDate(row.createdAt)) : "") + '</p>' +
+        messageHtml(row, state.tab === "recent" ||
+          (state.tab === "fastest" && idx < 3)) +
       '</div>' +
       '<div class="score">' + scoreHtml + '</div>' +
     '</li>';
@@ -1371,8 +1575,8 @@ function renderLeaderboard(){
   $("board-sub").textContent = state.tab === "best"
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
-    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總用時排名（換關休息不計時）"
-    : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡（最多顯示 300 筆）";
+    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面，前三名可以留下留言（最多 50 字）；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總用時排名（換關休息不計時），前三名也可以留言"
+    : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡全部看得到（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
 
@@ -1529,6 +1733,14 @@ $("again-btn").addEventListener("click", function(){
   startGame();
 });
 $("retry-save-btn").addEventListener("click", saveResult);
+$("message-input").addEventListener("input", updateMessageCount);
+$("message-send-btn").addEventListener("click", sendTop3Message);
+$("message-skip-btn").addEventListener("click", function(){
+  var job = state.saveJob;
+  if (job && job.messageSaving) return;
+  if (job) job.messageDone = true;   /* skipped: do not offer again */
+  $("message-box").classList.add("hidden");
+});
 $("view-board-btn").addEventListener("click", function(){
   if (state.saving) return;
   /* Leaving the finish dialog for the leaderboard ends any run in
