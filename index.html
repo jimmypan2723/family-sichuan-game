@@ -180,6 +180,10 @@
     border-radius:999px;background:var(--felt);color:var(--cream);
     font-size:1.0625rem;font-weight:900}
   .dialog .completions .count{color:var(--gold);font-variant-numeric:tabular-nums}
+  .dialog .next-level{margin:1rem 0 0;padding:.75rem 1rem;border-radius:1rem;
+    border:2px dashed var(--gold);background:var(--cream);color:#2b2118;
+    font-size:1.0625rem;font-weight:900;line-height:1.5}
+  .dialog .next-level .next-desc{display:block;font-size:.875rem;font-weight:500;color:#7a6a55}
   .dialog .save-status{font-weight:700;margin:.75rem 0 0}
   .dialog .save-error{color:var(--accent);font-weight:500;font-size:.875rem;text-align:left;margin:.5rem 0 0}
   .dialog .actions{display:flex;gap:.5rem;margin-top:1.25rem}
@@ -281,7 +285,9 @@
     分；用一次提示扣 200 分；自己按洗牌一次扣 100 分。最低 100 分。沒有可以連的牌時會自動洗牌，不扣分。
     完成後成績會自動存到共享排行榜，家人打開這個連結都看得到彼此的成績。</p>
     <p>四種關卡：原始（消掉留空）、集中（同列左右牌往中間靠攏）、分開（同列左右牌往兩邊推開，以中線為準）、
-    重力（上方的牌往下掉補位）。四種關卡的排行榜和完成次數都分開計算；以前的成績都算「原始關卡」。</p>
+    重力（上方的牌往下掉補位）。四種關卡的排行榜和完成次數都分開計算；以前的成績都算「原始關卡」。
+    完成任一關卡後，完成視窗會自動顯示將進入的下一關（原始→集中→分開→重力），
+    按按鈕就用同一個臉直接開始下一關；重力完成後四種關卡全部完成，下一輪回到原始關卡。</p>
   </details>
 </main>
 
@@ -293,11 +299,13 @@
     <p id="finish-summary" class="summary"></p>
     <p class="final-score serif"><span id="finish-score">0</span><span class="unit">分</span></p>
     <p id="finish-completions" class="completions" role="status"></p>
+    <p id="next-level" class="next-level" role="status"></p>
     <p id="save-status" class="save-status" role="status"></p>
     <p id="save-error" class="save-error hidden" role="alert"></p>
     <button id="retry-save-btn" type="button" class="btn-primary btn-wide hidden">再儲存一次</button>
+    <button id="next-btn" type="button" class="btn-primary btn-wide"></button>
     <div class="actions">
-      <button id="again-btn" type="button" class="btn-primary">再玩一次</button>
+      <button id="again-btn" type="button" class="btn-outline">再玩一次這一關</button>
       <button id="view-board-btn" type="button" class="btn-outline">看排行榜</button>
     </div>
   </div>
@@ -331,8 +339,19 @@ var COLS = 8, ROWS = 6, PAIRS = (ROWS * COLS) / 2;
    count as the original level; existing data is never rewritten. */
 var MODES = ["original", "center", "split", "gravity"];
 var MODE_LABELS = { original: "原始", center: "集中", split: "分開", gravity: "重力" };
+var MODE_DESCS = {
+  original: "消掉就留空，不移動",
+  center: "同列左右牌往中間靠攏",
+  split: "同列左右牌往兩邊推開",
+  gravity: "上方的牌往下掉補位"
+};
 function validMode(m){ return MODES.indexOf(m) >= 0 ? m : "original"; }
 function modeLabel(m){ return MODE_LABELS[validMode(m)] + "關卡"; }
+/* Level progression after a finish: original → center → split →
+   gravity, then back to original for the next round. */
+function nextMode(m){
+  return MODES[(MODES.indexOf(validMode(m)) + 1) % MODES.length];
+}
 
 /* ---------- Firebase Firestore (shared scores, public, no login) ---------- */
 var FIREBASE = {
@@ -864,6 +883,20 @@ function showFinish(){
      corrected from the freshly loaded leaderboard once saved. */
   var prior = countCompletions(state.playerFace, state.gameMode);
   renderFinishCompletions(prior === null ? null : prior + 1);
+  /* Automatically announce the next level (same face continues);
+     the timer only starts when the next-level button is pressed. */
+  var next = nextMode(state.gameMode);
+  if (state.gameMode === "gravity"){
+    $("next-level").innerHTML = "🏆 四種關卡全部完成！" +
+      '<span class="next-desc">下一輪將回到「' + modeLabel(next) + "」：" +
+      MODE_DESCS[next] + "。準備好再按，計時才會開始</span>";
+    $("next-btn").textContent = "回到「" + modeLabel(next) + "」▶";
+  } else {
+    $("next-level").innerHTML = "⏭️ 將進入下一關：「" + modeLabel(next) + "」" +
+      '<span class="next-desc">' + MODE_DESCS[next] +
+      "。準備好再按，計時才會開始</span>";
+    $("next-btn").textContent = "進入下一關：「" + modeLabel(next) + "」▶";
+  }
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
   $("save-status").textContent = "儲存成績中…";
@@ -1083,7 +1116,26 @@ $("switch-btn").addEventListener("click", function(){
   renderPicker();
   window.scrollTo({ top: 0 });
 });
-$("again-btn").addEventListener("click", startGame);
+function syncModePicker(){
+  document.querySelectorAll('input[name="mode"]').forEach(function(radio){
+    radio.checked = radio.value === state.mode;
+  });
+  document.querySelectorAll(".mode-option").forEach(function(opt){
+    opt.classList.toggle("picked",
+      opt.querySelector('input[name="mode"]').checked);
+  });
+}
+$("next-btn").addEventListener("click", function(){
+  /* Same face, straight into the next level in the sequence. */
+  state.mode = nextMode(state.gameMode);
+  syncModePicker();
+  startGame();
+});
+$("again-btn").addEventListener("click", function(){
+  state.mode = state.gameMode;
+  syncModePicker();
+  startGame();
+});
 $("retry-save-btn").addEventListener("click", saveResult);
 $("view-board-btn").addEventListener("click", function(){
   $("finish-overlay").classList.add("hidden");
