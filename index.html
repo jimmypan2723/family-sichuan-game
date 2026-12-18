@@ -505,7 +505,10 @@ function postScore(rec, documentId){
   var url = SCORES_URL + "?key=" + FIREBASE.apiKey +
     (documentId ? "&documentId=" + encodeURIComponent(documentId) : "");
   var controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  var timer = controller ? setTimeout(function(){ controller.abort(); }, 20000) : null;
+  /* 10s per attempt: if the reply is lost, give up on this attempt
+     sooner and let the retry below sort it out — retrying is safe
+     because the document id is fixed (see postScoreWithRetry). */
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, 10000) : null;
   return fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -525,6 +528,25 @@ function postScore(rec, documentId){
   }).catch(function(err){
     if (timer) clearTimeout(timer);
     throw err;
+  });
+}
+
+/* Save with quiet automatic retries: a lost reply or a brief network
+   hiccup should never surface as 「存檔失敗」. Try up to 5 times with
+   growing waits in between (1s, 2s, 4s, 8s); the finish dialog just
+   keeps showing 「儲存中…」 the whole time, and only if every attempt
+   fails does the caller show the failure message. Retrying cannot
+   duplicate the record: every attempt posts under the same fixed
+   documentId, so if an earlier attempt actually landed, the next one
+   gets Firestore's 409 and postScore treats that as already saved. */
+var SAVE_ATTEMPTS = 5;
+function postScoreWithRetry(rec, documentId, attempt){
+  attempt = attempt || 1;
+  return postScore(rec, documentId).catch(function(err){
+    if (attempt >= SAVE_ATTEMPTS) throw err;
+    var delay = Math.min(8000, 1000 * Math.pow(2, attempt - 1));
+    return new Promise(function(resolve){ setTimeout(resolve, delay); })
+      .then(function(){ return postScoreWithRetry(rec, documentId, attempt + 1); });
   });
 }
 
@@ -1083,7 +1105,7 @@ function showFinish(){
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
   setSaveButtonsDisabled(false);
-  $("save-status").textContent = "儲存成績中…";
+  $("save-status").textContent = "儲存中…";
   $("finish-overlay").classList.remove("hidden");
 }
 function setSaveButtonsDisabled(disabled){
@@ -1118,7 +1140,7 @@ function saveResult(){
   setSaveButtonsDisabled(true);
   $("save-error").classList.add("hidden");
   $("retry-save-btn").classList.add("hidden");
-  $("save-status").textContent = "儲存成績中…";
+  $("save-status").textContent = "儲存中…";
   /* The single-level result always saves to its own level; a finished
      all-clear run additionally saves one mode=allclear record with the
      four-leg totals and per-leg detail. Retry only re-posts whichever
@@ -1126,7 +1148,7 @@ function saveResult(){
   var chain = Promise.resolve();
   if (!job.singleDone){
     chain = chain.then(function(){
-      return postScore({
+      return postScoreWithRetry({
         faceIndex: job.faceIndex,
         score: job.finished.score,
         solveSeconds: job.finished.seconds,
@@ -1147,7 +1169,7 @@ function saveResult(){
   if (job.allClear && !job.allClearDone){
     chain = chain.then(function(){
       var ac = job.allClear;
-      return postScore({
+      return postScoreWithRetry({
         faceIndex: job.faceIndex,
         score: ac.score,
         solveSeconds: ac.seconds,
@@ -1207,7 +1229,8 @@ function saveResult(){
         "🏆 你完成了「" + modeLabel(job.mode) + "」！";
     $("save-status").textContent = "";
     var e = $("save-error");
-    e.textContent = "儲存失敗（" +
+    /* Only reached after all SAVE_ATTEMPTS automatic retries failed. */
+    e.textContent = "已自動重試 " + SAVE_ATTEMPTS + " 次還是儲存失敗（" +
       (err && err.name === "AbortError" ? "儲存逾時" : err.message) +
       "），請檢查網路後再按「再儲存一次」。重試不會重複記錄這一局。";
     e.classList.remove("hidden");
