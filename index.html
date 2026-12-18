@@ -76,6 +76,10 @@
   .mode-section .empty-box{margin-top:.5rem;padding:1rem}
   .mode-tag{margin-left:.5rem;border-radius:999px;background:var(--felt);color:var(--cream);
     padding:.125rem .5rem;font-size:.75rem;font-weight:700;white-space:nowrap}
+  .mode-section.all-clear{margin-top:2rem;border:2px solid var(--gold);
+    border-radius:1.25rem;padding:1rem}
+  .all-clear-note{color:var(--dim);font-size:.875rem;margin:.375rem 0 0}
+  .mode-tag.all-clear-tag{background:var(--gold);color:#3a2a00}
 
   /* game */
   .game{padding-top:1rem}
@@ -272,7 +276,7 @@
       <button type="button" role="tab" data-tab="fastest" aria-selected="false">最快完成</button>
       <button type="button" role="tab" data-tab="recent" aria-selected="false">最近紀錄</button>
     </div>
-    <p id="board-sub" class="board-sub">四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次</p>
+    <p id="board-sub" class="board-sub">四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列四關都完成過的人，依四關最高分總和排名</p>
     <div class="refresh-row">
       <button id="refresh-btn" type="button" class="refresh-btn">↻ 更新排行榜</button>
     </div>
@@ -287,7 +291,10 @@
     <p>四種關卡：原始（消掉留空）、集中（同列左右牌往中間靠攏）、分開（同列左右牌往兩邊推開，以中線為準）、
     重力（上方的牌往下掉補位）。四種關卡的排行榜和完成次數都分開計算；以前的成績都算「原始關卡」。
     完成任一關卡後，完成視窗會自動顯示將進入的下一關（原始→集中→分開→重力），
-    按按鈕就用同一個臉直接開始下一關；重力完成後四種關卡全部完成，下一輪回到原始關卡。</p>
+    按按鈕就用同一個臉直接開始下一關；重力完成後四種關卡全部完成，下一輪回到原始關卡。
+    每人最高分和最快完成最後還有一區「全破關」，只列四種關卡都完成過的人：
+    最高分全破關依四關最高分總和排名，最快完成全破關依四關最快時間總和排名，
+    每一列都看得到各關的成績明細。</p>
   </details>
 </main>
 
@@ -951,9 +958,11 @@ function saveResult(){
 
 /* ---------- leaderboard ----------
    Best-per-face and fastest are split into one section per level
-   (original / center / split / gravity); recent mixes all levels and
-   each row names the level it was completed on. Records without a
-   mode field were already mapped to "original" when loaded. */
+   (original / center / split / gravity), plus a fifth "全破關"
+   (all-clear) section listing only faces that have completed all
+   four levels; recent mixes all levels and each row names the level
+   it was completed on. Records without a mode field were already
+   mapped to "original" when loaded. */
 function modeRows(mode){
   var rows = (state.scores || []).filter(function(r){ return r.mode === mode; });
   if (state.tab === "best"){
@@ -971,6 +980,76 @@ function modeRows(mode){
   return rows.slice()
     .sort(function(a, b){ return a.solveSeconds - b.solveSeconds || b.score - a.score; })
     .slice(0, 20);
+}
+/* 全破關: only faces with at least one completion in every level.
+   Best tab ranks by the sum of each level's best score; fastest tab
+   ranks by the sum of each level's fastest time. Each level's best
+   score and fastest time are taken independently (they may come
+   from different games), matching the per-level sections above. */
+function allClearRows(){
+  var byFace = {};
+  (state.scores || []).forEach(function(r){
+    var face = byFace[r.faceIndex] || (byFace[r.faceIndex] = {});
+    var m = face[r.mode] || (face[r.mode] =
+      { best: null, fastest: null, completions: 0 });
+    m.completions += 1;
+    if (!m.best || r.score > m.best.score) m.best = r;
+    if (!m.fastest || r.solveSeconds < m.fastest.solveSeconds) m.fastest = r;
+  });
+  var entries = [];
+  Object.keys(byFace).forEach(function(k){
+    var face = byFace[k];
+    if (!MODES.every(function(mode){ return !!face[mode]; })) return;
+    var entry = {
+      faceIndex: Number(k), perMode: face,
+      totalScore: 0, totalTime: 0, completions: 0
+    };
+    MODES.forEach(function(mode){
+      entry.totalScore += face[mode].best.score;
+      entry.totalTime += face[mode].fastest.solveSeconds;
+      entry.completions += face[mode].completions;
+    });
+    entries.push(entry);
+  });
+  return entries.sort(function(a, b){
+    return state.tab === "fastest"
+      ? a.totalTime - b.totalTime || b.totalScore - a.totalScore
+      : b.totalScore - a.totalScore || a.totalTime - b.totalTime;
+  });
+}
+function allClearRowHtml(entry, idx){
+  /* Highlight when the just-saved record is one of the per-level
+     best/fastest records making up this row. */
+  var mine = !!state.savedId && MODES.some(function(mode){
+    var m = entry.perMode[mode];
+    var rec = state.tab === "fastest" ? m.fastest : m.best;
+    return rec && rec.id === state.savedId;
+  });
+  var breakdown = MODES.map(function(mode){
+    var m = entry.perMode[mode];
+    return MODE_LABELS[mode] + " " + (state.tab === "fastest"
+      ? formatTime(m.fastest.solveSeconds)
+      : m.best.score.toLocaleString() + " 分");
+  }).join(" · ");
+  var scoreHtml = state.tab === "fastest"
+    ? '<p class="num serif">' + formatTime(entry.totalTime) + '</p>' +
+      '<p class="unit">四關總時間</p>'
+    : '<p class="num serif">' + entry.totalScore.toLocaleString() + '</p>' +
+      '<p class="unit">四關總分</p>';
+  return '<li class="row' + (mine ? " mine" : "") + '">' +
+      '<span class="rank serif' + (idx < 3 ? " r" + (idx + 1) : "") + '">' +
+        (idx + 1) + '</span>' +
+      '<img class="face" src="' + FACES[entry.faceIndex] + '" alt="' +
+        esc(faceLabel(entry.faceIndex)) + ' 的臉" />' +
+      '<div class="meta">' +
+        '<p class="name">' + esc(faceLabel(entry.faceIndex)) +
+          '<span class="mode-tag all-clear-tag">全破關</span>' +
+          (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
+        '<p class="detail">' + breakdown + '</p>' +
+        '<p class="detail">四關共完成 ' + entry.completions + ' 次</p>' +
+      '</div>' +
+      '<div class="score">' + scoreHtml + '</div>' +
+    '</li>';
 }
 function recentRows(){
   return (state.scores || []).slice().sort(function(a, b){
@@ -1008,8 +1087,9 @@ function renderLeaderboard(){
     btn.setAttribute("aria-selected", btn.getAttribute("data-tab") === state.tab ? "true" : "false");
   });
   $("board-sub").textContent = state.tab === "best"
-    ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次"
-    : state.tab === "fastest" ? "四種關卡分開排名，每區用時最短的紀錄排在最前面"
+    ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列四關都完成過的人，依四關最高分總和排名"
+    : state.tab === "fastest"
+    ? "四種關卡分開排名，每區用時最短的紀錄排在最前面；最後的「全破關」區只列四關都完成過的人，依四關最快時間總和排名"
     : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡（最多顯示 300 筆）";
   $("board-total").textContent =
     state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
@@ -1036,8 +1116,9 @@ function renderLeaderboard(){
     return;
   }
   /* Best / fastest: one section per level, in original/center/split/
-     gravity order, each ranked on its own. */
-  body.innerHTML = MODES.map(function(mode){
+     gravity order, each ranked on its own, then the 全破關 section
+     for faces that have completed all four levels. */
+  var sections = MODES.map(function(mode){
     var rows = modeRows(mode);
     var count = state.scores.filter(function(r){ return r.mode === mode; }).length;
     var inner = rows.length === 0
@@ -1049,7 +1130,22 @@ function renderLeaderboard(){
       '<h3 class="serif"><span>「' + esc(modeLabel(mode)) + '」</span>' +
       '<span class="mode-count">共 ' + count + ' 筆紀錄</span></h3>' +
       inner + "</section>";
-  }).join("");
+  });
+  var cleared = allClearRows();
+  var clearedInner = cleared.length === 0
+    ? '<p class="empty-box">還沒有人四種關卡都完成過 — ' +
+      '原始、集中、分開、重力各完成一次，就會出現在這裡！</p>'
+    : '<ol class="rows">' +
+      cleared.map(function(entry, idx){ return allClearRowHtml(entry, idx); }).join("") +
+      "</ol>";
+  sections.push(
+    '<section class="mode-section all-clear">' +
+    '<h3 class="serif"><span>🏆「全破關」</span>' +
+    '<span class="mode-count">' + cleared.length + ' 人全破關</span></h3>' +
+    '<p class="all-clear-note">只列四種關卡都完成過的人，依' +
+    (state.tab === "fastest" ? "四關最快時間總和" : "四關最高分總和") +
+    '排名</p>' + clearedInner + "</section>");
+  body.innerHTML = sections.join("");
 }
 function loadScores(){
   return fetchScores().then(function(rows){
