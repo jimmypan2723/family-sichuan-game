@@ -140,6 +140,11 @@
   .empty-box{margin-top:1.5rem;border:1px dashed var(--border);background:var(--surface);
     border-radius:1rem;padding:2rem 1rem;text-align:center;color:var(--dim)}
   .load-msg{margin-top:1.5rem;text-align:center;color:var(--dim)}
+  .board-banner{margin-top:.75rem;border:1px solid var(--gold);background:var(--cream);
+    color:#2b2118;border-radius:1rem;padding:.625rem .875rem;font-size:.875rem;
+    display:flex;align-items:center;gap:.625rem;flex-wrap:wrap}
+  .board-banner .banner-text{flex:1;min-width:12rem}
+  .board-banner .refresh-btn{background:#fff}
   ol.rows{list-style:none;margin:.75rem 0 0;padding:0;display:flex;flex-direction:column;gap:.5rem}
   .row{display:flex;align-items:center;gap:.75rem;border:1px solid var(--border);
     background:var(--surface);border-radius:1rem;padding:.625rem .75rem}
@@ -524,7 +529,11 @@ function fetchScores(){
     return fetch(url, controller ? { signal: controller.signal } : undefined)
       .then(function(res){
         if (timer) clearTimeout(timer);
-        if (!res.ok) throw new Error("HTTP " + res.status);
+        if (!res.ok){
+          var err = new Error("HTTP " + res.status);
+          err.status = res.status;
+          throw err;
+        }
         return res.json();
       })
       .then(function(data){
@@ -643,6 +652,95 @@ function patchMessageWithRetry(documentId, message, attempt){
     return new Promise(function(resolve){ setTimeout(resolve, delay); })
       .then(function(){ return patchMessageWithRetry(documentId, message, attempt + 1); });
   });
+}
+
+/* ---------- leaderboard cache + fetch throttling ----------
+   Firestore's free tier allows 50,000 document reads a day, and one
+   full leaderboard load reads every record. Family playing a lot (plus
+   the old 30-second auto-refresh) burned through it and the board
+   showed 「排行榜載入失敗」 (HTTP 429 RESOURCE_EXHAUSTED). So: cache the
+   last good leaderboard in localStorage and show it immediately on
+   open, refresh in the background at most once a minute per session,
+   back off for minutes after a failure instead of hammering, and on
+   failure keep showing the cached board with a gentle notice. Saving
+   a score merges the saved row locally instead of re-reading the
+   whole collection. */
+var SCORES_CACHE_KEY = "family-sichuan-scores-v1";
+var SCORES_FRESH_MS = 60000;          /* don't re-fetch within a minute */
+var QUOTA_BACKOFF_MS = 5 * 60 * 1000; /* 429: wait 5 min before retrying */
+var ERROR_BACKOFF_MS = 60000;         /* other failures: wait a minute */
+function sanitizeCachedRow(r){
+  if (!r || typeof r !== "object") return null;
+  function num(v){ return typeof v === "number" && isFinite(v) ? Math.round(v) : null; }
+  var row = {
+    id: typeof r.id === "string" ? r.id : "",
+    faceIndex: num(r.faceIndex), score: num(r.score),
+    solveSeconds: num(r.solveSeconds), moves: num(r.moves),
+    hints: num(r.hints) || 0, shuffles: num(r.shuffles) || 0,
+    mode: validRecordMode(r.mode),
+    legs: MODES.map(function(mode, i){
+      var leg = Array.isArray(r.legs) ? r.legs[i] : null;
+      return { mode: mode,
+        score: leg ? num(leg.score) : null,
+        seconds: leg ? num(leg.seconds) : null };
+    }),
+    message: cleanMessage(r.message),
+    createdAt: typeof r.createdAt === "string" ? r.createdAt : null
+  };
+  if (row.faceIndex === null || row.faceIndex < 0 ||
+      row.faceIndex >= FACES.length || row.score === null ||
+      row.solveSeconds === null || row.moves === null) return null;
+  return row;
+}
+function loadScoresCache(){
+  try {
+    var raw = localStorage.getItem(SCORES_CACHE_KEY);
+    if (!raw) return null;
+    var data = JSON.parse(raw);
+    if (!data || !Array.isArray(data.rows)) return null;
+    var rows = data.rows.map(sanitizeCachedRow).filter(Boolean);
+    return { rows: dedupeScores(rows),
+             savedAt: typeof data.savedAt === "number" ? data.savedAt : null };
+  } catch (e){ return null; }
+}
+var CACHED_SCORES = loadScoresCache();
+function persistScoresCache(){
+  if (!state.scores) return;
+  try {
+    localStorage.setItem(SCORES_CACHE_KEY, JSON.stringify({
+      savedAt: state.scoresUpdatedAt || Date.now(), rows: state.scores
+    }));
+  } catch (e){ /* private mode / full storage: cache is best-effort */ }
+}
+function formatClock(ts){
+  if (!ts) return "";
+  try {
+    return new Intl.DateTimeFormat("zh-TW", {
+      hour: "2-digit", minute: "2-digit", hour12: false
+    }).format(new Date(ts));
+  } catch (e){ return ""; }
+}
+/* Merge one just-saved record into the loaded board (and cache)
+   instead of re-reading the whole collection after every finish.
+   Only when a board is already loaded — merging into nothing would
+   show a one-record board as if it were the whole leaderboard. */
+function mergeScoreRow(row){
+  if (!row || !row.id || !state.scores) return;
+  var clean = sanitizeCachedRow(row);
+  if (!clean) return;
+  var found = false;
+  state.scores = state.scores.map(function(r){
+    if (r.id === clean.id){ found = true; return clean; }
+    return r;
+  });
+  if (!found) state.scores.push(clean);
+  state.scores = dedupeScores(state.scores);
+  state.scoresUpdatedAt = Date.now();
+  /* The board is current as of this save; don't let the auto-refresh
+     re-read the collection right after it. */
+  state.lastFetchSucceededAt = state.scoresUpdatedAt;
+  persistScoresCache();
+  renderLeaderboard();
 }
 
 /* ---------- game logic ---------- */
@@ -821,8 +919,16 @@ var state = {
   timerId: null,
   hintTimerId: null,
   tab: "best",
-  scores: null,        /* null = not loaded yet */
+  scores: CACHED_SCORES ? CACHED_SCORES.rows : null, /* cache first */
   scoresError: false,
+  scoresErrorKind: null,   /* "quota" (429) or "error" */
+  scoresUpdatedAt: CACHED_SCORES ? CACHED_SCORES.savedAt : null,
+  scoresLoading: false,
+  scoresLoadPromise: null, /* in-flight load, shared by all callers */
+  lastFetchStartedAt: 0,
+  lastFetchSucceededAt: CACHED_SCORES && CACHED_SCORES.savedAt
+    ? CACHED_SCORES.savedAt : 0,
+  nextFetchAllowedAt: 0,   /* failure backoff deadline */
   savedId: null,
   savedAllClearId: null,
   singleSaved: false,
@@ -1346,6 +1452,7 @@ function updateMessageCount(){
    earned in the top 3 stays visible down to 10th) and in 最近紀錄. */
 function offerTop3Message(job){
   if (job.messageDone || job.messageTargets) return;
+  if (job.rankReliable === false) return; /* unknown rank: don't guess */
   var targets = [];
   /* Fall back to the provisional rank if the saved record is not in
      the reloaded list (reload failed / de-duplicated), so a top-3
@@ -1401,12 +1508,13 @@ function sendTop3Message(){
       if (job.messageTargets.some(function(t){ return t.id === r.id; }))
         r.message = message;
     });
+    state.scoresUpdatedAt = Date.now();
+    persistScoresCache();
     renderLeaderboard();
     if (state.saveJob !== job) return;
     setSaveButtonsDisabled(false);
     $("message-box").classList.add("hidden");
     status.textContent = "💬 留言已儲存！在「最快完成」前 10 名和「最近紀錄」都看得到，就算之後被擠到第 4～10 名也還在";
-    loadScores();
   }).catch(function(){
     job.messageSaving = false;
     if (state.saveJob !== job) return;
@@ -1432,6 +1540,7 @@ function saveResult(){
       finished: Object.assign({}, state.finished),
       allClear: state.pendingAllClear
         ? Object.assign({}, state.pendingAllClear) : null,
+      hadScores: !!state.scores,
       singleDone: false, allClearDone: false,
       singleId: null, allClearId: null,
       saving: false, done: false
@@ -1473,6 +1582,7 @@ function saveResult(){
       }, job.gameId + "-" + job.mode).then(function(row){
         job.singleDone = true;
         job.singleId = row.id;
+        mergeScoreRow(row);
         if (state.saveJob === job){
           state.singleSaved = true;
           state.savedId = row.id;
@@ -1495,6 +1605,7 @@ function saveResult(){
       }, job.gameId + "-allclear").then(function(row){
         job.allClearDone = true;
         job.allClearId = row.id;
+        mergeScoreRow(row);
         if (state.saveJob === job){
           state.allClearSaved = true;
           state.savedAllClearId = row.id;
@@ -1503,8 +1614,16 @@ function saveResult(){
     });
   }
   chain.then(function(){
-    return loadScores();
+    /* The saved rows were merged locally above; re-reading the whole
+       collection after every finish is what burned the read quota.
+       Only fetch when no board was loaded at all (no cache), and even
+       then the failure backoff in loadScores still applies. */
+    if (!job.hadScores) return loadScores({ force: true });
+    return null;
   }).then(function(){
+    /* Rank/counts are only trustworthy against a full board: one that
+       was already loaded, or one the reload just brought in. */
+    job.rankReliable = job.hadScores || (!!state.scores && !state.scoresError);
     job.saving = false;
     job.done = true;
     if (state.saveJob !== job) return;
@@ -1512,8 +1631,11 @@ function saveResult(){
     setSaveButtonsDisabled(false);
     /* Counted from the freshly loaded, de-duplicated leaderboard, so
        this game counts exactly once. */
-    var completions = countCompletions(job.faceIndex, job.mode);
+    var completions = job.rankReliable
+      ? countCompletions(job.faceIndex, job.mode) : null;
     if (completions !== null) renderFinishCompletions(Math.max(1, completions));
+    else $("finish-completions").textContent =
+      "🏆 你完成了「" + modeLabel(job.mode) + "」！";
     /* Where this result stands among every collected record of its
        level — and, for a finished all-clear run, among all 全破關
        runs too — by fastest time, with the top-percent share. If the
@@ -1522,6 +1644,12 @@ function saveResult(){
        to inserting this result into the loaded records: the rank and
        percentile must always be shown, never silently hidden. */
     var rankLines = [], usedFallback = false;
+    if (!job.rankReliable){
+      renderFinishRank([], "");
+      $("save-status").textContent = "已儲存到「" + modeLabel(job.mode) +
+        "」排行榜！（排行榜暫時忙碌，名次稍後更新就看得到）";
+      return;
+    }
     var singleInfo = fastestRankInfo(job.mode, job.singleId);
     if (!singleInfo){
       singleInfo = provisionalRankInfo(job.mode, job.finished.seconds,
@@ -1724,17 +1852,39 @@ function renderLeaderboard(){
     ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名；完成當下擠進前三筆可以留下留言（最多 50 字），留言之後一直保留，就算被擠到第 4～10 名也還看得到；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言，留言同樣保留到前 10 名"
     : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡全部看得到（最多顯示 300 筆）";
   $("board-total").textContent =
-    state.scores && state.scores.length > 0 ? "共 " + state.scores.length + " 筆紀錄" : "";
+    state.scores && state.scores.length > 0
+      ? "共 " + state.scores.length + " 筆紀錄" +
+        (state.scoresLoading ? " · 更新中…"
+          : state.scoresUpdatedAt
+            ? " · 更新於 " + formatClock(state.scoresUpdatedAt) : "")
+      : state.scoresLoading ? "更新中…" : "";
+  /* Busy (e.g. read quota exhausted) but a cached board exists: keep
+     showing it under a gentle banner instead of an error page. */
+  var banner = "";
+  if (state.scoresError && state.scores){
+    var retryAt = state.nextFetchAllowedAt > Date.now()
+      ? "，約 " + formatClock(state.nextFetchAllowedAt) + " 後自動再試" : "";
+    banner = '<div class="board-banner" role="status">' +
+      '<span class="banner-text">⏳ 排行榜暫時忙碌，顯示上次資料' +
+      (state.scoresUpdatedAt
+        ? "（" + formatClock(state.scoresUpdatedAt) + " 更新）" : "") +
+      retryAt + '。遊戲照常可以玩，成績照常儲存。</span>' +
+      '<button type="button" class="refresh-btn" id="board-retry">再試一次</button></div>';
+  }
 
   if (state.scores === null && !state.scoresError){
     body.innerHTML = '<p class="load-msg">載入排行榜中…</p>';
     return;
   }
   if (state.scoresError && !state.scores){
+    var retryAt2 = state.nextFetchAllowedAt > Date.now()
+      ? "約 " + formatClock(state.nextFetchAllowedAt) + " 後會自動再試，" : "";
     body.innerHTML =
-      '<div class="empty-box"><p style="color:var(--accent);font-weight:700;margin:0">排行榜載入失敗</p>' +
-      '<button type="button" class="refresh-btn" id="board-retry" style="margin-top:.5rem">再試一次</button></div>';
-    $("board-retry").addEventListener("click", function(){ loadScores(); });
+      '<div class="empty-box"><p style="font-weight:700;margin:0">⏳ 排行榜暫時忙碌</p>' +
+      '<p style="margin:.5rem 0 0">' + retryAt2 +
+      '遊戲照常可以玩，成績照常儲存，稍後回來就看得到大家的成績。</p>' +
+      '<button type="button" class="refresh-btn" id="board-retry" style="margin-top:.75rem">再試一次</button></div>';
+    $("board-retry").addEventListener("click", function(){ loadScores({ force: true }); });
     return;
   }
   if (state.tab === "recent"){
@@ -1743,8 +1893,9 @@ function renderLeaderboard(){
       body.innerHTML = '<p class="empty-box">還沒有成績紀錄，來玩第一局吧！</p>';
       return;
     }
-    body.innerHTML = '<ol class="rows">' +
+    body.innerHTML = banner + '<ol class="rows">' +
       recent.map(function(row, idx){ return rowHtml(row, idx); }).join("") + "</ol>";
+    bindBoardRetry();
     return;
   }
   /* Best / fastest: one section per level, in original/center/split/
@@ -1784,14 +1935,46 @@ function renderLeaderboard(){
       ? "全破關總用時排名，每一筆紀錄都列出（同一人多次都列），顯示前 10 名"
       : "全破關總分排名，每人顯示自己最好的一次") +
     '</p>' + clearedInner + "</section>");
-  body.innerHTML = sections.join("");
+  body.innerHTML = banner + sections.join("");
+  bindBoardRetry();
 }
-function loadScores(){
-  return fetchScores().then(function(rows){
+function bindBoardRetry(){
+  var btn = $("board-retry");
+  if (btn) btn.addEventListener("click", function(){ loadScores({ force: true }); });
+}
+function loadScores(opts){
+  opts = opts || {};
+  /* One in-flight load shared by every caller (open, auto-refresh,
+     manual refresh, finish dialog) — never parallel full reads. */
+  if (state.scoresLoadPromise) return state.scoresLoadPromise;
+  var now = Date.now();
+  /* Failure backoff applies to everyone, manual clicks included:
+     when the read quota is exhausted, retrying only fails again.
+     The banner already says when the next automatic try happens. */
+  if (now < state.nextFetchAllowedAt){
+    renderLeaderboard();
+    return Promise.resolve(state.scores);
+  }
+  /* Same session, board already fresh (or just merged after a save):
+     don't re-read the whole collection. Manual refresh forces it. */
+  if (!opts.force && state.scores && state.lastFetchSucceededAt &&
+      now - state.lastFetchSucceededAt < SCORES_FRESH_MS){
+    return Promise.resolve(state.scores);
+  }
+  state.lastFetchStartedAt = now;
+  state.scoresLoading = true;
+  renderLeaderboard();
+  var promise = fetchScores().then(function(rows){
     state.scores = rows;
     state.scoresError = false;
+    state.scoresErrorKind = null;
+    state.nextFetchAllowedAt = 0;
+    state.lastFetchSucceededAt = Date.now();
+    state.scoresUpdatedAt = state.lastFetchSucceededAt;
+    persistScoresCache();
     renderLeaderboard();
-    /* Seed Pan's first score once if it is not in Firestore yet. */
+    /* Seed Pan's first score once if it is not in Firestore yet;
+       merge it locally instead of re-reading everything. */
     if (!state.seedChecked){
       state.seedChecked = true;
       var hasSeed = rows.some(function(r){
@@ -1799,14 +1982,28 @@ function loadScores(){
                r.solveSeconds === SEED.solveSeconds && r.mode === "original";
       });
       if (!hasSeed){
-        return postScore(SEED, "seed-pan-first-score").then(function(){ return loadScores(); })
+        return postScore(SEED, "seed-pan-first-score")
+          .then(function(row){ mergeScoreRow(row); })
           .catch(function(){ /* seed retry happens on next page load */ });
       }
     }
-  }).catch(function(){
+  }).catch(function(err){
+    /* Keep whatever board we have (cache) on screen; only flag the
+       error so the banner / busy notice shows, and back off instead
+       of retrying on every auto-refresh tick. */
     state.scoresError = true;
+    state.scoresErrorKind = err && err.status === 429 ? "quota" : "error";
+    state.nextFetchAllowedAt = Date.now() +
+      (state.scoresErrorKind === "quota" ? QUOTA_BACKOFF_MS : ERROR_BACKOFF_MS);
     renderLeaderboard();
+  }).then(function(){
+    state.scoresLoading = false;
+    state.scoresLoadPromise = null;
+    renderLeaderboard();
+    return state.scores;
   });
+  state.scoresLoadPromise = promise;
+  return promise;
 }
 
 /* ---------- wiring ---------- */
@@ -1902,7 +2099,7 @@ $("view-board-btn").addEventListener("click", function(){
   loadScores();
   $("leaderboard").scrollIntoView({ behavior: "smooth", block: "start" });
 });
-$("refresh-btn").addEventListener("click", function(){ loadScores(); });
+$("refresh-btn").addEventListener("click", function(){ loadScores({ force: true }); });
 document.querySelectorAll(".tabs button").forEach(function(btn){
   btn.addEventListener("click", function(){
     state.tab = btn.getAttribute("data-tab");
@@ -1910,10 +2107,12 @@ document.querySelectorAll(".tabs button").forEach(function(btn){
   });
 });
 
-/* Keep the shared board fresh while the page is open. */
+/* Keep the shared board fresh while the page is open, gently:
+   loadScores itself enforces the once-a-minute freshness window and
+   the failure backoff, so this tick rarely costs a read. */
 setInterval(function(){
   if (!document.hidden) loadScores();
-}, 30000);
+}, 60000);
 
 renderPicker();
 renderLeaderboard();
