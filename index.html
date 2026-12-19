@@ -103,7 +103,7 @@
   .player-row .who .how{color:var(--dim);font-size:.875rem;margin:0}
   .pill-btn{flex-shrink:0;border-radius:999px;border:1px solid var(--border);
     background:var(--surface);padding:.5rem .75rem;font-size:.875rem;font-weight:500}
-  .stats{margin-top:1rem;display:grid;grid-template-columns:repeat(4,1fr);grid-gap:.5rem;gap:.5rem;text-align:center}
+  .stats{margin-top:.625rem;display:grid;grid-template-columns:repeat(4,1fr);grid-gap:.5rem;gap:.5rem;text-align:center}
   .stat{border:1px solid var(--border);background:var(--surface);border-radius:1rem;padding:.5rem .25rem}
   .stat .label{font-size:.75rem;color:var(--dim);font-weight:500;margin:0}
   .stat .value{font-weight:900;font-variant-numeric:tabular-nums;font-size:1.25rem;margin:0}
@@ -311,19 +311,21 @@
       <button id="switch-btn" type="button" class="pill-btn">換玩家</button>
     </div>
 
-    <div class="stats">
-      <div class="stat"><p class="label">用時</p><p id="stat-time" class="value big serif">00:00</p></div>
-      <div class="stat"><p class="label">剩下</p><p id="stat-left" class="value serif">48 張</p></div>
-      <div class="stat"><p class="label">步數</p><p id="stat-moves" class="value serif">0</p></div>
-      <div class="stat"><p class="label">預估分數</p><p id="stat-score" class="value serif">10,000</p></div>
-    </div>
-
     <div class="board-wrap">
       <div class="board">
         <div id="tiles" class="tiles" role="grid" aria-label="連連看牌面"></div>
         <svg id="path-svg" class="path-svg hidden" preserveAspectRatio="none" aria-hidden="true"></svg>
       </div>
       <div id="board-done" class="board-done hidden" role="status">🎉 全部消完了！</div>
+    </div>
+
+    <!-- Stats (time first) sit below the board so the whole board
+         starts higher and fits on shorter screens without scrolling. -->
+    <div class="stats">
+      <div class="stat"><p class="label">用時</p><p id="stat-time" class="value big serif">00:00</p></div>
+      <div class="stat"><p class="label">剩下</p><p id="stat-left" class="value serif">48 張</p></div>
+      <div class="stat"><p class="label">步數</p><p id="stat-moves" class="value serif">0</p></div>
+      <div class="stat"><p class="label">預估分數</p><p id="stat-score" class="value serif">10,000</p></div>
     </div>
 
     <p id="notice" class="notice" role="status"></p>
@@ -392,6 +394,10 @@
     <h2 class="serif">🎉 全部消完了！</h2>
     <p id="finish-summary" class="summary"></p>
     <p class="final-score serif"><span id="finish-score">0</span><span class="unit">分</span></p>
+    <!-- Next-level button directly under the score, before rank /
+         message details, so low-resolution screens can tap it
+         without scrolling the dialog. -->
+    <button id="next-btn" type="button" class="btn-primary btn-wide"></button>
     <p id="finish-completions" class="completions" role="status"></p>
     <p id="finish-rank" class="rank-status" role="status"></p>
     <p id="next-level" class="next-level" role="status"></p>
@@ -409,7 +415,6 @@
     <p id="message-status" class="message-status hidden" role="status"></p>
     <p id="save-error" class="save-error hidden" role="alert"></p>
     <button id="retry-save-btn" type="button" class="btn-primary btn-wide hidden">再儲存一次</button>
-    <button id="next-btn" type="button" class="btn-primary btn-wide"></button>
     <div class="actions">
       <button id="again-btn" type="button" class="btn-outline">再玩一次這一關</button>
       <button id="view-board-btn" type="button" class="btn-outline">看排行榜</button>
@@ -1837,8 +1842,8 @@ function showFinish(){
   setSaveButtonsDisabled(false);
   $("save-status").textContent = "儲存中…";
   $("finish-overlay").classList.remove("hidden");
-  /* Start at the top so the score, rank and percentile are the first
-     thing seen, even on a short phone screen. */
+  /* Start at the top so the score and the next-level button under it
+     are the first thing seen, even on a short phone screen. */
   document.querySelector("#finish-overlay .dialog").scrollTop = 0;
 }
 function setSaveButtonsDisabled(disabled){
