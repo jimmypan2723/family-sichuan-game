@@ -69,10 +69,18 @@
   .mode-option .mode-name{display:flex;align-items:center;font-weight:900}
   .mode-option input{accent-color:var(--accent);width:1.125rem;height:1.125rem;margin:0 .375rem 0 0;flex-shrink:0}
   .mode-option .mode-desc{margin-top:.125rem;font-size:.75rem;line-height:1.125rem;color:var(--dim)}
-  .mode-option.picked,.mode-option:has(input:checked){
+  /* Keep .picked in its OWN rule, never in a selector list with
+     :has(): iOS 12 Safari doesn't know :has, and one unknown
+     selector invalidates the whole list — the JS-toggled .picked
+     red highlight would be dropped along with it. */
+  .mode-option.picked{
     border-color:var(--accent);background:var(--cream);color:#2b2118;
     box-shadow:0 0 0 2px var(--accent)}
-  .mode-option.picked .mode-desc,.mode-option:has(input:checked) .mode-desc{color:#7a6a55}
+  .mode-option:has(input:checked){
+    border-color:var(--accent);background:var(--cream);color:#2b2118;
+    box-shadow:0 0 0 2px var(--accent)}
+  .mode-option.picked .mode-desc{color:#7a6a55}
+  .mode-option:has(input:checked) .mode-desc{color:#7a6a55}
   .mode-section{margin-top:1.5rem}
   .mode-section h3{display:flex;align-items:baseline;justify-content:space-between;
     font-size:1.125rem;font-weight:900;margin:0}
@@ -180,12 +188,15 @@
   .rank.r1{background:#f5c542;color:#5c4300}
   .rank.r2{background:#d7dde3;color:#3d4852}
   .rank.r3{background:#e0a370;color:#5c3312}
+  .rank.wide{width:auto;min-width:2rem;padding:0 .375rem;font-size:.75rem}
   .row img.face{width:2.75rem;height:2.75rem;flex-shrink:0;border-radius:999px;
     border:2px solid var(--gold);object-fit:cover}
   .row .meta{flex:1;min-width:0}
   .row .meta .name{font-weight:700;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .row .meta .detail{font-size:.75rem;line-height:1.25rem;color:var(--dim);margin:0}
   .row.mine .meta .detail{color:#7a6a55}
+  .row .meta .rank-detail{font-size:.875rem;line-height:1.4rem;font-weight:900;margin:0}
+  .row .meta .rank-detail .rank-num{color:var(--accent);font-variant-numeric:tabular-nums}
   .new-tag{margin-left:.5rem;border-radius:999px;background:var(--accent);color:#fff;
     padding:.125rem .5rem;font-size:.75rem;font-weight:700}
   .row .score{text-align:right;flex-shrink:0}
@@ -361,7 +372,10 @@
     都列出排名，同一人多次都列，各關卡與全破關區都依用時排序顯示前 10 名。</p>
     <p>完成任一關卡或全破關後，完成視窗會顯示這次成績在該關卡（或全破關）
     所有已收集成績中以完成時間計算排第幾名、約前百分之多少
-    （例如第 3 名／共 54 筆，約前 6%）。</p>
+    （例如第 3 名／共 54 筆，約前 6%）。
+    「最近紀錄」每一筆也都會標示完成的關卡（原始／集中／分開／重力／全破關），
+    以及該筆在該關卡「最快完成」目前第幾名，前三名顯示🥇🥈🥉獎牌；
+    紀錄還沒全部載入時，名次依已載入紀錄計算，顯示為「約第 N 名」，實際名次可能更後面。</p>
     <p>前三名留言：完成任一關卡或全破關後，如果這次成績以完成時間計算
     擠進該關卡（或全破關）「最快完成」的前三筆紀錄（不分人，同一人
     多次都算），完成視窗會出現留言框，
@@ -1463,7 +1477,7 @@ function startGame(opts){
   $("finish-overlay").classList.add("hidden");
   startTimer();
   renderGame();
-  $("game").scrollIntoView({ block: "start" });
+  $("game").scrollIntoView(); /* no options object: iOS 12 Safari */
 }
 
 function autoShuffle(current, message){
@@ -2223,20 +2237,74 @@ function modeTotal(mode){
     return meta.modeCounts[mode];
   return (state.scores || []).filter(function(r){ return r.mode === mode; }).length;
 }
+var MEDALS = ["🥇", "🥈", "🥉"];
 function rowHtml(row, idx){
-  var mine = row.id && row.id === state.savedId;
-  var rankCls = state.tab !== "recent" && idx < 3 ? " r" + (idx + 1) : "";
+  var mine = row.id &&
+    (row.id === state.savedId || row.id === state.savedAllClearId);
+  /* Recent rows are in completion order, so the row's position there
+     says nothing about how good the result is. Instead, each recent
+     row names its level and where this record currently ranks in
+     that level's 「最快完成」 (every record ranked on its own, same
+     person multiple times — the same ordering as the fastest tab),
+     with a medal for the top 3. The rank is counted over the records
+     currently loaded: exact while that level is fully loaded,
+     otherwise marked 約第 N 名 because an unloaded record could
+     still be faster and push it down (the board subtitle explains
+     the mark). The left badge shows that rank (or medal), not the
+     chronological position, so the two numbers never clash. */
+  var recentRank = null;
+  if (state.tab === "recent" && state.scores){
+    var loadedMode = state.scores.filter(function(r){
+      return r.mode === row.mode;
+    });
+    var fasterLoaded = loadedMode.filter(function(r){
+      return r !== row && compareFastest(r, row) < 0;
+    }).length;
+    var meta = state.boardMeta;
+    var countedTotal = meta && meta.modeCounts &&
+      typeof meta.modeCounts[row.mode] === "number"
+      ? meta.modeCounts[row.mode] : null;
+    var exact = !meta || meta.complete ||
+      (countedTotal !== null && countedTotal <= loadedMode.length);
+    recentRank = {
+      rank: fasterLoaded + 1,
+      exact: exact,
+      /* Show the level's total only when it is actually known:
+         fully loaded, or from the count query. */
+      total: exact ? loadedMode.length : countedTotal
+    };
+  }
+  var badge, rankCls, rankHtml = "";
+  if (recentRank){
+    var medal = recentRank.rank <= 3 ? MEDALS[recentRank.rank - 1] : "";
+    badge = medal || String(recentRank.rank);
+    rankCls = (recentRank.rank <= 3 ? " r" + recentRank.rank : "") +
+      (!medal && recentRank.rank >= 100 ? " wide" : "");
+    rankHtml = '<p class="rank-detail">' +
+      (medal ? medal + " " : "") + "「" + esc(modeLabel(row.mode)) +
+      "」最快完成" + (recentRank.exact ? "第 " : "約第 ") +
+      '<span class="rank-num">' + recentRank.rank + "</span> 名" +
+      (recentRank.total !== null ? "／共 " + recentRank.total + " 筆" : "") +
+      "</p>";
+  } else {
+    badge = String(idx + 1);
+    rankCls = state.tab !== "recent" && idx < 3 ? " r" + (idx + 1) : "";
+  }
   var scoreHtml = state.tab === "fastest"
     ? '<p class="num serif">' + formatTime(row.solveSeconds) + '</p>' +
       '<p class="unit">' + row.score.toLocaleString() + ' 分</p>'
     : '<p class="num serif">' + row.score.toLocaleString() + '</p><p class="unit">分</p>';
   return '<li class="row' + (mine ? " mine" : "") + '">' +
-      '<span class="rank serif' + rankCls + '">' + (idx + 1) + '</span>' +
+      '<span class="rank serif' + rankCls + '"' +
+        (recentRank ? ' aria-hidden="true"' : "") + '>' + badge + '</span>' +
       '<img class="face" src="' + FACES[row.faceIndex] + '" alt="' + esc(faceLabel(row.faceIndex)) + ' 的臉" />' +
       '<div class="meta">' +
         '<p class="name">' + esc(faceLabel(row.faceIndex)) +
-          '<span class="mode-tag">' + esc(modeLabel(row.mode)) + '</span>' +
+          '<span class="mode-tag' +
+            (row.mode === "allclear" ? " all-clear-tag" : "") + '">' +
+            esc(modeLabel(row.mode)) + '</span>' +
           (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
+        rankHtml +
         '<p class="detail">' +
           (state.tab === "best" && row.completions
             ? '已完成 ' + row.completions + ' 次 · ' : "") +
@@ -2262,7 +2330,7 @@ function renderLeaderboard(){
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
     ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名；完成當下擠進前三筆可以留下留言（最多 50 字），留言之後一直保留，就算被擠到第 4～10 名也還看得到；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言，留言同樣保留到前 10 名"
-    : "最新完成的紀錄排在最前面，每一筆都有標示完成的關卡，前三名留下的留言在這裡都看得到（先顯示最新 100 筆，可按下方按鈕載入更早的紀錄）";
+    : "最新完成的紀錄排在最前面，每一筆都標示完成的關卡，以及它在該關卡「最快完成」目前第幾名（左邊圓圈就是這個名次，前三名顯示🥇🥈🥉獎牌）；紀錄還沒全部載入時，名次依已載入紀錄計算並加「約」標示，實際名次可能更後面。前三名留下的留言在這裡都看得到（先顯示最新 100 筆，可按下方按鈕載入更早的紀錄）";
   var refreshBtn = $("refresh-btn");
   refreshBtn.disabled = state.scoresLoading;
   refreshBtn.textContent = state.scoresLoading ? "更新中…" : "↻ 更新排行榜";
@@ -2536,7 +2604,7 @@ $("switch-btn").addEventListener("click", function(){
   $("game").classList.add("hidden");
   $("picker").classList.remove("hidden");
   renderPicker();
-  window.scrollTo({ top: 0 });
+  window.scrollTo(0, 0); /* old-style args: iOS 12 Safari ignores scrollTo({top:0}) */
 });
 function syncModePicker(){
   document.querySelectorAll('input[name="mode"]').forEach(function(radio){
@@ -2584,7 +2652,7 @@ $("view-board-btn").addEventListener("click", function(){
   state.finishDismissed = true; /* watchdog must not reopen it */
   $("finish-overlay").classList.add("hidden");
   loadScores();
-  $("leaderboard").scrollIntoView({ behavior: "smooth", block: "start" });
+  $("leaderboard").scrollIntoView(); /* no behavior:"smooth": iOS 12 Safari */
 });
 $("refresh-btn").addEventListener("click", manualRefresh);
 document.querySelectorAll(".tabs button").forEach(function(btn){
