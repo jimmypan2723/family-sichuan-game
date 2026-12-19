@@ -96,9 +96,14 @@
   .stat .label{font-size:.75rem;color:var(--dim);font-weight:500;margin:0}
   .stat .value{font-weight:900;font-variant-numeric:tabular-nums;font-size:1.25rem;margin:0}
   .stat .value.big{font-size:1.5rem;color:var(--accent)}
-  .board-wrap{margin-top:.75rem;border-radius:1.5rem;padding:.625rem;
+  .board-wrap{position:relative;margin-top:.75rem;border-radius:1.5rem;padding:.625rem;
     background:radial-gradient(ellipse at center,var(--felt) 0%,var(--felt-deep) 100%);
     box-shadow:inset 0 2px 10px rgba(0,0,0,.35)}
+  /* Shown on the cleared board itself, so finishing never leaves a
+     blank all-green board even if the finish dialog is delayed. */
+  .board-done{position:absolute;inset:0;display:flex;align-items:center;
+    justify-content:center;text-align:center;padding:1rem;color:var(--cream);
+    font-size:1.5rem;font-weight:900}
   @media(min-width:640px){.board-wrap{padding:.75rem}}
   .board{position:relative}
   .tiles{display:grid;grid-template-columns:repeat(8,1fr);gap:.25rem}
@@ -179,11 +184,14 @@
   details.howto p{color:var(--dim);margin:.5rem 0 0}
 
   /* finish dialog */
-  .overlay{position:fixed;inset:0;z-index:20;display:flex;align-items:flex-end;justify-content:center;
+  /* Centered (not bottom-anchored): in in-app webviews whose fixed
+     viewport extends under the toolbar, a bottom sheet can sit below
+     the visible area and leave only the dimmed green board on screen. */
+  .overlay{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
     background:rgba(0,0,0,.55);padding:1rem;
     padding-bottom:max(1rem,env(safe-area-inset-bottom,0px),var(--bottom-padding,0px))}
-  @media(min-width:640px){.overlay{align-items:center}}
-  .dialog{width:100%;max-width:28rem;max-height:100%;overflow-y:auto;border-radius:1.5rem;background:var(--surface);
+  .dialog{width:100%;max-width:28rem;max-height:100%;max-height:calc(100dvh - 2rem);
+    overflow-y:auto;border-radius:1.5rem;background:var(--surface);
     padding:1.5rem;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.35)}
   .dialog img.avatar{width:5rem;height:5rem;border-radius:999px;border:4px solid var(--gold);object-fit:cover}
   .dialog h2{font-size:1.875rem;font-weight:900;margin:.75rem 0 0}
@@ -283,6 +291,7 @@
         <div id="tiles" class="tiles" role="grid" aria-label="連連看牌面"></div>
         <svg id="path-svg" class="path-svg hidden" viewBox="0 0 8 6" preserveAspectRatio="none" aria-hidden="true"></svg>
       </div>
+      <div id="board-done" class="board-done hidden" role="status">🎉 全部消完了！</div>
     </div>
 
     <p id="notice" class="notice" role="status"></p>
@@ -1153,6 +1162,7 @@ var state = {
   elapsed: 0,
   notice: "",
   finished: null,
+  finishDismissed: false, /* player left the finish dialog on purpose */
   gameOver: false,
   confirmAction: null,
   startedAt: null,
@@ -1288,6 +1298,10 @@ function renderTiles(){
     svg.innerHTML = "";
     svg.classList.add("hidden");
   }
+  /* A cleared board says so on the board itself — never a blank
+     all-green screen waiting on the finish dialog. */
+  $("board-done").classList.toggle("hidden",
+    !(state.left === 0 && state.finished));
 }
 
 /* ---------- timer: starts with the game, stops for good on finish ---------- */
@@ -1343,6 +1357,7 @@ function startGame(opts){
   state.elapsed = 0;
   state.notice = "";
   state.finished = null;
+  state.finishDismissed = false;
   state.gameOver = false;
   state.confirmAction = null;
   state.savedId = null;
@@ -1391,11 +1406,19 @@ function clickTile(r, c){
     return;
   }
   state.path = connectPath;
-  state.clearing = [first, { r:r, c:c }];
+  var clearingPair = [first, { r:r, c:c }];
+  state.clearing = clearingPair;
   state.selected = null;
   state.hintPair = null;
   renderGame();
+  var clearingGameId = state.gameId;
   setTimeout(function(){
+    /* Stale timer: the player restarted / switched during the clear
+       animation, so this pair no longer belongs to the board on
+       screen. Applying it anyway would punch two holes in the new
+       board and leave odd tiles that can never finish. */
+    if (state.clearing !== clearingPair || state.gameId !== clearingGameId)
+      return;
     var clearedGrid = state.grid.map(function(row){ return row.slice(); });
     clearedGrid[first.r][first.c] = null;
     clearedGrid[r][c] = null;
@@ -1438,9 +1461,28 @@ function clickTile(r, c){
           };
         }
       }
+      state.notice = "🎉 全部消完了！";
+      state.finishDismissed = false;
       renderGame();
-      showFinish();
-      saveResult();
+      /* The dialog and the save are independent: a failure in either
+         must not block the other, or the player is left staring at
+         the empty green board with no way forward. */
+      try { showFinish(); }
+      catch (e){ $("finish-overlay").classList.remove("hidden"); }
+      try { saveResult(); } catch (e){ /* dialog already visible */ }
+      /* Watchdog: if the dialog somehow still is not on screen a
+         moment later (webview timer/paint glitch), show it again —
+         unless the player already left it on purpose. */
+      var finishedGameId = state.gameId;
+      setTimeout(function(){
+        if (state.gameId !== finishedGameId || state.left !== 0 ||
+            !state.finished || state.finishDismissed ||
+            state.screen !== "game") return;
+        if (!$("finish-overlay").classList.contains("hidden")) return;
+        try { showFinish(); }
+        catch (e){ $("finish-overlay").classList.remove("hidden"); }
+        try { saveResult(); } catch (e){ /* already saving/saved */ }
+      }, 1500);
     } else if (!findHintPair(nextGrid)){
       autoShuffle(nextGrid, "沒有可以連的牌了，已自動洗牌（不扣分）");
     } else {
@@ -1611,6 +1653,11 @@ function renderFinishCompletions(count){
   }
 }
 function showFinish(){
+  /* Show the dialog FIRST, before any rank/next-level computation:
+     if anything below ever throws, the player still sees the finish
+     dialog instead of being stuck on the empty green board. */
+  $("finish-overlay").classList.remove("hidden");
+  document.querySelector("#finish-overlay .dialog").scrollTop = 0;
   var f = state.finished;
   $("finish-avatar").src = FACES[state.playerFace];
   $("finish-avatar").alt = "你的臉（" + faceLabel(state.playerFace) + "）";
@@ -1627,8 +1674,11 @@ function showFinish(){
   /* Show the rank and percentile right away, computed against the
      records collected so far; saveResult confirms it against the
      freshly reloaded leaderboard once this result is saved. */
-  var provisional = provisionalRankLines(
-    state.gameMode, f, state.pendingAllClear);
+  var provisional = [];
+  try {
+    provisional = provisionalRankLines(
+      state.gameMode, f, state.pendingAllClear);
+  } catch (e){ provisional = []; /* rank is decoration, never a blocker */ }
   if (provisional.length > 0){
     renderFinishRank(provisional, "（儲存後再確認一次排名）");
   } else {
@@ -2373,6 +2423,7 @@ $("start-btn").addEventListener("click", function(){
 $("hint-btn").addEventListener("click", useHint);
 $("shuffle-btn").addEventListener("click", useShuffle);
 $("restart-btn").addEventListener("click", function(){
+  if (state.clearing) return; /* let the pair finish clearing first */
   if (inProgress() && state.confirmAction !== "restart"){
     state.confirmAction = "restart"; renderGame(); return;
   }
@@ -2382,10 +2433,15 @@ $("restart-btn").addEventListener("click", function(){
   startGame({ keepChallenge: true });
 });
 $("switch-btn").addEventListener("click", function(){
+  if (state.clearing) return; /* let the pair finish clearing first */
   if (inProgress() && state.confirmAction !== "switch"){
     state.confirmAction = "switch"; renderGame(); return;
   }
   state.confirmAction = null;
+  state.clearing = null;
+  state.path = null;
+  state.selected = null;
+  state.hintPair = null;
   state.challenge = null;     /* switching face abandons any all-clear run */
   state.gameOver = true;      /* stop the clock while picking */
   state.startedAt = null;
@@ -2439,6 +2495,7 @@ $("view-board-btn").addEventListener("click", function(){
   /* Leaving the finish dialog for the leaderboard ends any run in
      progress (a completed all-clear is already saved by then). */
   if (!state.pendingAllClear) state.challenge = null;
+  state.finishDismissed = true; /* watchdog must not reopen it */
   $("finish-overlay").classList.add("hidden");
   loadScores();
   $("leaderboard").scrollIntoView({ behavior: "smooth", block: "start" });
