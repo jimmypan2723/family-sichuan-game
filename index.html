@@ -2250,8 +2250,10 @@ function rowHtml(row, idx){
      currently loaded: exact while that level is fully loaded,
      otherwise marked 約第 N 名 because an unloaded record could
      still be faster and push it down (the board subtitle explains
-     the mark). The left badge shows that rank (or medal), not the
-     chronological position, so the two numbers never clash. */
+     the mark). The left badge stays the plain chronological
+     sequence number (1, 2, 3… newest first); the rank and any
+     medal live only in the rank-detail line, never duplicated
+     in the badge. */
   var recentRank = null;
   if (state.tab === "recent" && state.scores){
     var loadedMode = state.scores.filter(function(r){
@@ -2274,29 +2276,27 @@ function rowHtml(row, idx){
       total: exact ? loadedMode.length : countedTotal
     };
   }
-  var badge, rankCls, rankHtml = "";
+  /* Left badge is always the row's sequence number in this list
+     (recent: newest first), never the level rank/medal. */
+  var badge = String(idx + 1);
+  var rankCls = (state.tab !== "recent" && idx < 3 ? " r" + (idx + 1) : "") +
+    (idx >= 99 ? " wide" : "");
+  var rankHtml = "";
   if (recentRank){
     var medal = recentRank.rank <= 3 ? MEDALS[recentRank.rank - 1] : "";
-    badge = medal || String(recentRank.rank);
-    rankCls = (recentRank.rank <= 3 ? " r" + recentRank.rank : "") +
-      (!medal && recentRank.rank >= 100 ? " wide" : "");
     rankHtml = '<p class="rank-detail">' +
       (medal ? medal + " " : "") + "「" + esc(modeLabel(row.mode)) +
       "」最快完成" + (recentRank.exact ? "第 " : "約第 ") +
       '<span class="rank-num">' + recentRank.rank + "</span> 名" +
       (recentRank.total !== null ? "／共 " + recentRank.total + " 筆" : "") +
       "</p>";
-  } else {
-    badge = String(idx + 1);
-    rankCls = state.tab !== "recent" && idx < 3 ? " r" + (idx + 1) : "";
   }
   var scoreHtml = state.tab === "fastest"
     ? '<p class="num serif">' + formatTime(row.solveSeconds) + '</p>' +
       '<p class="unit">' + row.score.toLocaleString() + ' 分</p>'
     : '<p class="num serif">' + row.score.toLocaleString() + '</p><p class="unit">分</p>';
   return '<li class="row' + (mine ? " mine" : "") + '">' +
-      '<span class="rank serif' + rankCls + '"' +
-        (recentRank ? ' aria-hidden="true"' : "") + '>' + badge + '</span>' +
+      '<span class="rank serif' + rankCls + '">' + badge + '</span>' +
       '<img class="face" src="' + FACES[row.faceIndex] + '" alt="' + esc(faceLabel(row.faceIndex)) + ' 的臉" />' +
       '<div class="meta">' +
         '<p class="name">' + esc(faceLabel(row.faceIndex)) +
@@ -2330,7 +2330,7 @@ function renderLeaderboard(){
     ? "四種關卡分開排名，每張臉的最高分都會一直保留，也看得到每個人在每個關卡完成了幾次；最後的「全破關」區只列從原始開始連續闖完四關的人，依全破關總分排名"
     : state.tab === "fastest"
     ? "四種關卡分開排名，每一筆紀錄都列出（同一人多次都列），依用時排序顯示前 10 名；完成當下擠進前三筆可以留下留言（最多 50 字），留言之後一直保留，就算被擠到第 4～10 名也還看得到；最後的「全破關」區只列從原始開始連續闖完四關的紀錄，每一筆都列出，依全破關總用時排名顯示前 10 名（換關休息不計時），前三筆也可以留言，留言同樣保留到前 10 名"
-    : "最新完成的紀錄排在最前面，每一筆都標示完成的關卡，以及它在該關卡「最快完成」目前第幾名（左邊圓圈就是這個名次，前三名顯示🥇🥈🥉獎牌）；紀錄還沒全部載入時，名次依已載入紀錄計算並加「約」標示，實際名次可能更後面。前三名留下的留言在這裡都看得到（先顯示最新 100 筆，可按下方按鈕載入更早的紀錄）";
+    : "最新完成的紀錄排在最前面（左邊圓圈是順序編號），每一筆都標示完成的關卡，以及它在該關卡「最快完成」目前第幾名，前三名在該行顯示🥇🥈🥉獎牌；紀錄還沒全部載入時，名次依已載入紀錄計算並加「約」標示，實際名次可能更後面。前三名留下的留言在這裡都看得到（先顯示最新 100 筆，可按下方按鈕載入更早的紀錄）";
   var refreshBtn = $("refresh-btn");
   refreshBtn.disabled = state.scoresLoading;
   refreshBtn.textContent = state.scoresLoading ? "更新中…" : "↻ 更新排行榜";
