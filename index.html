@@ -128,7 +128,13 @@
   @keyframes tile-pop{0%{transform:scale(1)}40%{transform:scale(1.14)}100%{transform:scale(1)}}
   @keyframes hint-pulse{0%,100%{box-shadow:0 0 0 3px var(--hint)}50%{box-shadow:0 0 0 6px var(--hint)}}
   @media (prefers-reduced-motion:reduce){.tile.hint,.tile.clearing{animation:none}}
-  .path-svg{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+  /* Size/position are set in px by drawPath() from the board's real
+     rect; width/height 100% here is only a pre-draw fallback. Colour
+     comes from CSS (not a stroke="var(--accent)" attribute, which old
+     Safari does not resolve in presentation attributes). */
+  .path-svg{position:absolute;top:0;left:0;width:100%;height:100%;overflow:visible;pointer-events:none}
+  .path-line{fill:none;stroke:var(--accent);stroke-linejoin:round;stroke-linecap:round}
+  .path-dot{fill:var(--accent)}
   .notice{margin:.5rem 0 0;min-height:1.5rem;text-align:center;font-size:.875rem;
     font-weight:500;color:var(--accent)}
   .controls{display:flex;margin-top:.25rem}
@@ -304,7 +310,7 @@
     <div class="board-wrap">
       <div class="board">
         <div id="tiles" class="tiles" role="grid" aria-label="連連看牌面"></div>
-        <svg id="path-svg" class="path-svg hidden" viewBox="0 0 8 6" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <svg id="path-svg" class="path-svg hidden" preserveAspectRatio="none" aria-hidden="true"></svg>
       </div>
       <div id="board-done" class="board-done hidden" role="status">🎉 全部消完了！</div>
     </div>
@@ -1274,6 +1280,84 @@ function renderStats(){
 }
 function sameCell(a, r, c){ return a && a.r === r && a.c === c; }
 function inPair(pair, r, c){ return pair && (sameCell(pair[0], r, c) || sameCell(pair[1], r, c)); }
+/* Draw the clearing line through the actual centre of every cell it
+   passes. The old drawing used a viewBox="0 0 8 6" stretched over the
+   board with points at (c + 0.5, r + 0.5), which assumes the cells
+   tile the board with no gaps and equal heights. The grid gaps alone
+   drift the line off the tile centres toward the edges, and on old
+   Safari (iOS 12, no aspect-ratio, padding-spacer tile heights) the
+   real row heights differ further, so the red line visibly missed
+   the green board's cells. Measuring each cell's
+   getBoundingClientRect centre makes the line land on the tiles as
+   rendered, whatever the browser did with gaps/spacers. (A clearing
+   tile's pop animation scales about its centre, so its centre —
+   the only thing measured — does not move.)
+   The SVG is sized in px to the board's real rect with a matching
+   pixel viewBox (1 unit = 1px), so no preserveAspectRatio stretching
+   is involved. Points that route around the outside (r/c = -1 or
+   ROWS/COLS) run through the middle of the felt padding just outside
+   the tiles instead of half a cell out, which overshot the green
+   frame. Elements are built with createElementNS rather than
+   svg.innerHTML, whose namespace handling is unreliable on old
+   Safari. */
+function drawPath(){
+  var svg = $("path-svg");
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  if (!state.path){ svg.classList.add("hidden"); return; }
+  var tilesEl = $("tiles");
+  var cells = tilesEl.children;
+  if (cells.length !== ROWS * COLS){ svg.classList.add("hidden"); return; }
+  var board = tilesEl.getBoundingClientRect();
+  if (!board.width || !board.height){ svg.classList.add("hidden"); return; }
+  /* Felt padding around the tiles, for the around-the-outside route. */
+  var wrap = tilesEl.parentNode.parentNode.getBoundingClientRect();
+  var pad = {
+    left: board.left - wrap.left, right: wrap.right - board.right,
+    top: board.top - wrap.top, bottom: wrap.bottom - board.bottom
+  };
+  function centre(r, c){
+    var rect = cells[r * COLS + c].getBoundingClientRect();
+    return {
+      x: rect.left - board.left + rect.width / 2,
+      y: rect.top - board.top + rect.height / 2,
+      w: rect.width
+    };
+  }
+  function pointFor(p){
+    var r = Math.max(0, Math.min(ROWS - 1, p.r));
+    var c = Math.max(0, Math.min(COLS - 1, p.c));
+    var mid = centre(r, c);
+    var x = mid.x, y = mid.y;
+    if (p.c < 0) x = -(pad.left > 0 ? pad.left / 2 : 6);
+    else if (p.c >= COLS) x = board.width + (pad.right > 0 ? pad.right / 2 : 6);
+    if (p.r < 0) y = -(pad.top > 0 ? pad.top / 2 : 6);
+    else if (p.r >= ROWS) y = board.height + (pad.bottom > 0 ? pad.bottom / 2 : 6);
+    return { x: x, y: y, w: mid.w };
+  }
+  var pts = state.path.map(pointFor);
+  var cellW = pts[0].w || board.width / COLS;
+  svg.setAttribute("viewBox", "0 0 " + board.width + " " + board.height);
+  svg.style.width = board.width + "px";
+  svg.style.height = board.height + "px";
+  var NS = "http://www.w3.org/2000/svg";
+  function num(v){ return Math.round(v * 10) / 10; }
+  var line = document.createElementNS(NS, "polyline");
+  line.setAttribute("points", pts.map(function(p){
+    return num(p.x) + "," + num(p.y);
+  }).join(" "));
+  line.setAttribute("class", "path-line");
+  line.setAttribute("stroke-width", String(Math.max(3, cellW * 0.09)));
+  svg.appendChild(line);
+  [pts[0], pts[pts.length - 1]].forEach(function(p){
+    var dot = document.createElementNS(NS, "circle");
+    dot.setAttribute("cx", String(num(p.x)));
+    dot.setAttribute("cy", String(num(p.y)));
+    dot.setAttribute("r", String(Math.max(4, cellW * 0.14)));
+    dot.setAttribute("class", "path-dot");
+    svg.appendChild(dot);
+  });
+  svg.classList.remove("hidden");
+}
 function renderTiles(){
   var wrap = $("tiles");
   wrap.innerHTML = "";
@@ -1299,20 +1383,7 @@ function renderTiles(){
       wrap.appendChild(btn);
     });
   });
-  var svg = $("path-svg");
-  if (state.path){
-    var pts = state.path.map(function(p){ return (p.c + 0.5) + "," + (p.r + 0.5); }).join(" ");
-    var first = state.path[0], last = state.path[state.path.length - 1];
-    svg.innerHTML =
-      '<polyline points="' + pts + '" fill="none" stroke="var(--accent)" stroke-width="0.09" ' +
-      'stroke-linejoin="round" stroke-linecap="round" />' +
-      '<circle cx="' + (first.c + 0.5) + '" cy="' + (first.r + 0.5) + '" r="0.14" fill="var(--accent)" />' +
-      '<circle cx="' + (last.c + 0.5) + '" cy="' + (last.r + 0.5) + '" r="0.14" fill="var(--accent)" />';
-    svg.classList.remove("hidden");
-  } else {
-    svg.innerHTML = "";
-    svg.classList.add("hidden");
-  }
+  drawPath();
   /* A cleared board says so on the board itself — never a blank
      all-green screen waiting on the finish dialog. */
   $("board-done").classList.toggle("hidden",
@@ -2541,6 +2612,13 @@ if (typeof IntersectionObserver !== "undefined"){
 }
 document.addEventListener("visibilitychange", function(){
   if (!document.hidden && boardOnScreen()) loadScores();
+});
+/* The clearing line is drawn in measured px (see drawPath), so if the
+   board changes size under it — rotation on old iOS fires both of
+   these — redraw it against the cells' new centres. */
+window.addEventListener("resize", function(){ if (state.path) drawPath(); });
+window.addEventListener("orientationchange", function(){
+  if (state.path) setTimeout(drawPath, 50);
 });
 
 renderPicker();
