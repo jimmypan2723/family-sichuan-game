@@ -2210,7 +2210,7 @@ function allClearRowHtml(entry, idx){
       '<div class="meta">' +
         '<p class="name">' + esc(faceLabel(entry.faceIndex)) +
           '<span class="mode-tag all-clear-tag">全破關</span>' +
-          (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
+          (mine ? '<span class="new-tag">剛完成</span>' : "") + '</p>' +
         (breakdown ? '<p class="detail">' + breakdown + '</p>' : "") +
         '<p class="detail">已全破關 ' + entry.runs + ' 次' +
           (state.tab === "fastest"
@@ -2308,7 +2308,7 @@ function rowHtml(row, idx){
           '<span class="mode-tag' +
             (row.mode === "allclear" ? " all-clear-tag" : "") + '">' +
             esc(modeLabel(row.mode)) + '</span>' +
-          (mine ? '<span class="new-tag">新紀錄</span>' : "") + '</p>' +
+          (mine ? '<span class="new-tag">剛完成</span>' : "") + '</p>' +
         rankHtml +
         '<p class="detail">' +
           (state.tab === "best" && row.completions
