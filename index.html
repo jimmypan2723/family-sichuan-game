@@ -308,7 +308,7 @@
         <p id="player-name" class="name"></p>
         <p id="player-how" class="how">點兩個一樣的人，連線最多轉兩個彎就可以消掉</p>
       </div>
-      <button id="switch-btn" type="button" class="pill-btn">換玩家</button>
+      <button id="switch-btn" type="button" class="pill-btn">從頭開始</button>
     </div>
 
     <div class="board-wrap">
@@ -333,7 +333,7 @@
     <div class="controls">
       <button id="hint-btn" type="button" class="btn-hint">💡 提示</button>
       <button id="shuffle-btn" type="button" class="btn-shuffle">洗牌</button>
-      <button id="restart-btn" type="button" class="btn-restart">重新開始</button>
+      <button id="restart-btn" type="button" class="btn-restart">重玩此關</button>
     </div>
   </section>
 
@@ -1280,8 +1280,8 @@ function renderGame(){
   }
   $("player-how").textContent = modeLabel(state.gameMode) + challengeNote +
     " · 點兩個一樣的人，連線最多轉兩個彎就可以消掉";
-  $("switch-btn").textContent = state.confirmAction === "switch" ? "確定換玩家？" : "換玩家";
-  $("restart-btn").textContent = state.confirmAction === "restart" ? "確定重來？" : "重新開始";
+  $("switch-btn").textContent = state.confirmAction === "switch" ? "確定從頭開始？" : "從頭開始";
+  $("restart-btn").textContent = state.confirmAction === "restart" ? "確定重玩此關？" : "重玩此關";
   $("hint-btn").innerHTML = "💡 提示" + (state.hints > 0 ? " ×" + state.hints : "");
   $("shuffle-btn").textContent = "洗牌" + (state.shuffles > 0 ? " ×" + state.shuffles : "");
   $("hint-btn").disabled = state.gameOver;
